@@ -192,8 +192,8 @@
           <p class="hint">One endpoint for OpenAI models and third-party models deployed in your Foundry resource (Llama, DeepSeek, Mistral, Grok, Phi …).</p>
           <label>Endpoint<input id="sFdEndpoint" placeholder="https://your-resource.services.ai.azure.com/"><span class="hint" id="sFdUrl">Paste the resource or project endpoint from the Foundry portal.</span></label>
           <label>Model deployment name<input id="sFdDeploy" placeholder="e.g. gpt-4.1, DeepSeek-V3, Llama-3.3-70B-Instruct"></label>
-          <label>API route<select id="sFdStyle"><option value="auto">Automatic</option><option value="v1">OpenAI v1 (/openai/v1)</option><option value="inference">Model inference (/models)</option></select></label>
-          <label>API version<input id="sFdVersion"><span class="hint">Only used by the /models route.</span></label>
+          <label>API route<select id="sFdStyle"><option value="auto">Automatic (Test tries every route)</option><option value="v1">OpenAI v1 (/openai/v1) · bearer key</option><option value="v1-key">OpenAI v1 (/openai/v1) · api-key header</option><option value="deployments">Azure deployments (/openai/deployments/…)</option><option value="inference">Model inference (/models)</option></select></label>
+          <label>API version<input id="sFdVersion"><span class="hint">Only used by the /models and deployments routes.</span></label>
           <label>API key<input type="password" id="sFdKey" autocomplete="off"><span class="hint" id="sFdState"></span></label>
           <div class="actions"><button class="ghost" data-test="foundry">Test connection</button><span class="test-out" id="test-foundry"></span></div>
         </div>

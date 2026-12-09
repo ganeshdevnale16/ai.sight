@@ -134,28 +134,32 @@ def default_provider() -> str:
     return next((k for k, v in st.items() if v), "claude")
 
 
-def get_provider(name: str | None = None, draft: dict | None = None) -> "BaseProvider":
+def get_provider(name: str | None = None, draft: dict | None = None, quick: bool = False) -> "BaseProvider":
     """Build a client. `draft` (from Settings → Test connection) overrides saved values; an empty key keeps the saved one."""
     name = name or default_provider()
     s = _settings()
     d = {k: v for k, v in (draft or {}).items() if v not in (None, "")}
+    for k in ("api_key", "endpoint", "base_url", "model", "deployment"):
+        if isinstance(d.get(k), str):
+            d[k] = d[k].strip()
+    tk = {"timeout": 45, "max_retries": 0} if quick else {}
     if name == "claude":
         key = d.get("api_key") or s.get("anthropic_api_key") or os.getenv("ANTHROPIC_API_KEY", "")
         if not key:
             raise LLMError("Claude is not set up. Add the Anthropic API key in Settings.")
-        return ClaudeProvider(key, d.get("model") or s.get("anthropic_model") or DEFAULT_CLAUDE_MODEL)
+        return ClaudeProvider(key, d.get("model") or s.get("anthropic_model") or DEFAULT_CLAUDE_MODEL, **tk)
     if name == "azure_openai":
         key = d.get("api_key") or s.get("azure_openai_api_key") or os.getenv("AZURE_OPENAI_API_KEY", "")
         ep = d.get("endpoint") or s.get("azure_openai_endpoint") or DEFAULT_AZURE_ENDPOINT
         if not (key and ep):
             raise LLMError("Azure OpenAI is not set up. Add the endpoint and API key in Settings.")
         return AzureProvider(key, ep, d.get("deployment") or s.get("azure_openai_deployment") or DEFAULT_AZURE_DEPLOYMENT,
-                             d.get("api_version") or s.get("azure_openai_api_version") or DEFAULT_AZURE_API_VERSION)
+                             d.get("api_version") or s.get("azure_openai_api_version") or DEFAULT_AZURE_API_VERSION, **tk)
     if name == "foundry":
         f = {**_foundry_cfg(s), **d}
         if not (f["api_key"] and f["endpoint"] and f["deployment"]):
             raise LLMError("Microsoft Foundry is not set up. Add the endpoint, model deployment name and key in Settings.")
-        return FoundryProvider(f["api_key"], f["endpoint"], f["deployment"], f["api_style"], f["api_version"])
+        return FoundryProvider(f["api_key"], f["endpoint"], f["deployment"], f["api_style"], f["api_version"], **tk)
     if name.startswith(CUSTOM_PREFIX):
         cid = name[len(CUSTOM_PREFIX):]
         m = next((x for x in custom_models(s) if x["id"] == cid), None)
@@ -168,7 +172,7 @@ def get_provider(name: str | None = None, draft: dict | None = None) -> "BasePro
         if not key and not _is_local(m["base_url"]):
             raise LLMError(f"{m.get('name') or cid} needs an API key. Add it in Settings.")
         return OpenAICompatProvider(name, m.get("name") or cid, m["base_url"], key or "not-needed", m["model"],
-                                    m.get("headers") if isinstance(m.get("headers"), dict) else None)
+                                    m.get("headers") if isinstance(m.get("headers"), dict) else None, **tk)
     raise LLMError(f"Unknown AI connection '{name}'")
 
 
@@ -264,7 +268,7 @@ class BaseProvider:
 
     def ping(self) -> str:
         return self.complete("You are a connectivity check.", [{"type": "text", "text": "Reply with the word OK."}],
-                             max_tokens=20)
+                             max_tokens=400)  # reasoning models spend tokens before answering
 
 
 # ------------------------------------------------------------------ Claude
@@ -272,12 +276,13 @@ class ClaudeProvider(BaseProvider):
     name = "claude"
     label = LABELS["claude"]
 
-    def __init__(self, key, model):
+    def __init__(self, key, model, timeout=600, max_retries=3):
         try:
             import anthropic
         except ImportError as e:
             raise LLMError("The 'anthropic' package is not installed.") from e
-        self.client = anthropic.Anthropic(api_key=key, timeout=600, max_retries=3)
+        self.client = anthropic.Anthropic(api_key=key, timeout=timeout, max_retries=max_retries)
+        self.base_url = "https://api.anthropic.com/v1/messages"
         self.model = model
 
     @staticmethod
@@ -425,6 +430,15 @@ class ChatCompletionsProvider(BaseProvider):
         return "I ran out of analysis steps before finishing. Try a narrower question.", trace
 
 
+def _omit():
+    """Header value that makes the OpenAI client drop the header (used to send only the api-key header)."""
+    try:
+        from openai._types import Omit
+        return Omit()
+    except Exception:  # very old client: fall back to an empty value
+        return ""
+
+
 def _openai():
     try:
         import openai
@@ -437,31 +451,131 @@ class AzureProvider(ChatCompletionsProvider):
     name = "azure_openai"
     label = LABELS["azure_openai"]
 
-    def __init__(self, key, endpoint, deployment, api_version):
+    def __init__(self, key, endpoint, deployment, api_version, timeout=600, max_retries=3):
         super().__init__()
+        endpoint = endpoint.strip()
+        if not re.match(r"^https?://", endpoint):
+            endpoint = "https://" + endpoint
+        u = urlparse(endpoint)
+        endpoint = f"{u.scheme}://{u.netloc}/"  # the client adds /openai/deployments/... itself
         self.client = _openai().AzureOpenAI(api_key=key, azure_endpoint=endpoint, api_version=api_version,
-                                            timeout=600, max_retries=3)
+                                            timeout=timeout, max_retries=max_retries)
         self.model = deployment
+        self.base_url = f"{endpoint}openai/deployments/{deployment}/chat/completions?api-version={api_version}"
+
+
+FOUNDRY_STYLES = ("v1", "v1-key", "deployments", "inference")
 
 
 class FoundryProvider(ChatCompletionsProvider):
+    """style: v1          = /openai/v1/ with the key as a Bearer token (+ api-key header)
+              v1-key      = /openai/v1/ with only the api-key header
+              deployments = classic /openai/deployments/<name>/chat/completions?api-version=…
+              inference   = /models/chat/completions?api-version=… (older Foundry model-inference API)
+       auto picks from the endpoint; Test connection tries all and remembers the one that works."""
     name = "foundry"
     label = LABELS["foundry"]
 
-    def __init__(self, key, endpoint, deployment, api_style="auto", api_version=DEFAULT_FOUNDRY_API_VERSION):
+    def __init__(self, key, endpoint, deployment, api_style="auto", api_version=DEFAULT_FOUNDRY_API_VERSION,
+                 timeout=600, max_retries=3):
         super().__init__()
-        base, style = foundry_base_url(endpoint, api_style)
-        kw = {"base_url": base, "api_key": key, "default_headers": {"api-key": key}, "timeout": 600, "max_retries": 3}
-        if style == "inference":
-            kw["default_query"] = {"api-version": api_version or "2024-05-01-preview"}
-        self.client = _openai().OpenAI(**kw)
+        oa = _openai()
+        host_base, auto_style = foundry_base_url(endpoint, "auto")
+        style = api_style if api_style in FOUNDRY_STYLES else auto_style
+        host = re.sub(r"/(openai/v1/?|models)$", "", host_base.rstrip("/"))
+        common = {"timeout": timeout, "max_retries": max_retries}
+        if style == "deployments":
+            ver = api_version if (api_version or "").startswith("20") and "2024-05-01" not in api_version else "2024-10-21"
+            self.client = oa.AzureOpenAI(api_key=key, azure_endpoint=host, api_version=ver, **common)
+            self.base_url = f"{host}/openai/deployments/{deployment}/chat/completions?api-version={ver}"
+        elif style == "inference":
+            ver = api_version or "2024-05-01-preview"
+            self.client = oa.OpenAI(base_url=host + "/models", api_key=key, default_headers={"api-key": key},
+                                    default_query={"api-version": ver}, **common)
+            self.base_url = f"{host}/models/chat/completions?api-version={ver}"
+        else:
+            headers = {"api-key": key}
+            if style == "v1-key":
+                headers["Authorization"] = _omit()
+            self.client = oa.OpenAI(base_url=host + "/openai/v1/", api_key=key, default_headers=headers, **common)
+            self.base_url = host + "/openai/v1/chat/completions"
         self.model = deployment
-        self.base_url, self.style = base, style
+        self.style = style
 
 
 class OpenAICompatProvider(ChatCompletionsProvider):
-    def __init__(self, pid, label, base_url, key, model, headers=None):
+    def __init__(self, pid, label, base_url, key, model, headers=None, timeout=600, max_retries=2):
         super().__init__()
         self.name, self.label, self.model = pid, label, model
-        self.client = _openai().OpenAI(base_url=base_url.rstrip("/") + "/", api_key=key,
-                                       default_headers=headers or None, timeout=600, max_retries=2)
+        base = base_url.strip().rstrip("/")
+        base = re.sub(r"/chat/completions$", "", base)  # people often paste the full URL
+        self.client = _openai().OpenAI(base_url=base + "/", api_key=key,
+                                       default_headers=headers or None, timeout=timeout, max_retries=max_retries)
+        self.base_url = base + "/chat/completions"
+
+
+# ------------------------------------------------------------------ connection test with plain-language diagnosis
+def explain_error(err: Exception, p=None) -> str:
+    """Turn an SDK / HTTP error into what the user should change."""
+    raw = str(getattr(err, "__cause__", None) or err)
+    status = getattr(getattr(err, "__cause__", None), "status_code", None) or getattr(err, "status_code", None)
+    low = raw.lower()
+    where = f" ({p.base_url})" if p is not None and getattr(p, "base_url", None) else ""
+    if "not installed" in low:
+        return raw
+    if status in (401, 403) or "unauthorized" in low or "access denied" in low or "invalid api key" in low \
+            or "incorrect api key" in low or "permissiondenied" in low:
+        return ("The key was rejected" + where + ". Copy the key again (for Azure/Foundry: Keys and Endpoint of the "
+                "SAME resource as the endpoint) and make sure it has no spaces. Detail: " + raw[:300])
+    if status == 404 or "deploymentnotfound" in low or "not found" in low or "resource not found" in low:
+        return ("Nothing answered at this address" + where + ". Use the exact DEPLOYMENT name from the portal "
+                "(Deployments list — not the model's family name), and check the endpoint. Detail: " + raw[:300])
+    if status == 429 or "rate limit" in low or "quota" in low:
+        return "The service is reachable but out of quota / rate-limited right now. Detail: " + raw[:300]
+    if "connection" in low or "name or service not known" in low or "getaddrinfo" in low or "timed out" in low \
+            or "timeout" in low or "ssl" in low:
+        return ("Could not reach the server" + where + ". Check the endpoint spelling (https://…), that the resource "
+                "allows public network access, and for a local model that the server is running. Detail: " + raw[:300])
+    if status == 400:
+        return "The service answered but refused the request" + where + ". Detail: " + raw[:400]
+    return raw[:500]
+
+
+def test_connection(name: str, draft: dict | None = None) -> dict:
+    """Ping a connection quickly. For Foundry on 'auto', try every route and report the one that works."""
+    import time
+    if name == "foundry":
+        s = _settings()
+        d = {k: v for k, v in (draft or {}).items() if v not in (None, "")}
+        style = d.get("api_style") or s.get("foundry_api_style") or "auto"
+        if style == "auto":
+            _, guess = foundry_base_url(d.get("endpoint") or s.get("foundry_endpoint") or DEFAULT_FOUNDRY_ENDPOINT)
+            order = ["inference", "v1", "v1-key", "deployments"] if guess == "inference" else \
+                    ["v1", "v1-key", "deployments", "inference"]
+            tried = []
+            for st in order:
+                p = None
+                try:
+                    p = get_provider("foundry", {**d, "api_style": st}, quick=True)
+                    t0 = time.time()
+                    out = p.ping()
+                    return {"ok": True, "reply": out.strip()[:40], "seconds": round(time.time() - t0, 2),
+                            "model": p.model, "base_url": p.base_url, "api_style": st, "tried": tried}
+                except Exception as e:  # noqa
+                    msg = explain_error(e, p)
+                    tried.append({"api_style": st, "url": getattr(p, "base_url", None), "error": msg})
+                    if "not installed" in msg or "is not set up" in msg:
+                        break
+            raise LLMError("No Foundry route worked. " + " | ".join(
+                f"[{t['api_style']}] {t['error']}" for t in tried))
+    p = None
+    try:
+        p = get_provider(name, draft, quick=True)
+        t0 = time.time()
+        out = p.ping()
+    except LLMError as e:
+        raise LLMError(explain_error(e, p)) from e
+    except Exception as e:  # noqa
+        raise LLMError(explain_error(e, p)) from e
+    return {"ok": True, "reply": out.strip()[:40], "seconds": round(time.time() - t0, 2), "model": p.model,
+            "base_url": getattr(p, "base_url", None)}

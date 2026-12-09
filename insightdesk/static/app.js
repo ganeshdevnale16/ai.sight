@@ -541,7 +541,7 @@
     if (t != null) {
       const m = S.custom[+t], out = $(`#cmt-${t}`); out.className = "test-out"; out.textContent = "Testing…";
       try { const r = await api("/api/settings/test", { method: "POST", json: { provider: "custom:" + m.id, draft: m.api_key ? { api_key: m.api_key } : null } }); out.className = "test-out ok"; out.textContent = `OK in ${r.seconds}s`; }
-      catch (err) { out.className = "test-out err"; out.textContent = err.message.slice(0, 160); }
+      catch (err) { out.className = "test-out err"; out.textContent = err.message; }
     }
   });
   $("#cmPreset").addEventListener("change", (e) => {
@@ -553,7 +553,7 @@
     const d = cmDraft(), out = $("#cmOut"); out.className = "test-out"; out.textContent = "Testing…";
     if (!d.base_url || !d.model) { out.className = "test-out err"; out.textContent = "Base URL and model are needed"; return; }
     try { const r = await api("/api/settings/test", { method: "POST", json: { provider: "custom:__draft__", draft: d } }); out.className = "test-out ok"; out.textContent = `Connected in ${r.seconds}s`; }
-    catch (e) { out.className = "test-out err"; out.textContent = e.message.slice(0, 160); }
+    catch (e) { out.className = "test-out err"; out.textContent = e.message; }
   });
   $("#cmAdd").addEventListener("click", () => {
     const d = cmDraft();
@@ -596,8 +596,15 @@
   $$("[data-test]").forEach((b) => b.addEventListener("click", async () => {
     if ($("#adminToken").value) sessionStorage.setItem("adminToken", $("#adminToken").value);
     const out = $(`#test-${b.dataset.test}`); out.className = "test-out"; out.textContent = "Testing…";
-    try { const r = await api("/api/settings/test", { method: "POST", json: { provider: b.dataset.test, draft: draftFor(b.dataset.test) } }); out.className = "test-out ok"; out.textContent = `Connected in ${r.seconds}s${r.base_url ? " · " + r.base_url : ""}`; }
-    catch (e) { out.className = "test-out err"; out.textContent = e.message.slice(0, 160); }
+    try {
+      const r = await api("/api/settings/test", { method: "POST", json: { provider: b.dataset.test, draft: draftFor(b.dataset.test) } });
+      out.className = "test-out ok";
+      out.textContent = `Connected in ${r.seconds}s · ${r.base_url || ""}`;
+      if (r.api_style) {
+        $("#sFdStyle").value = r.api_style;
+        out.textContent += ` · route: ${r.api_style}${r.saved_style ? " (remembered)" : " — press Save settings to keep it"}`;
+      }
+    } catch (e) { out.className = "test-out err"; out.textContent = e.message; }
   }));
 
   // ------------------------------------------------------------ boot

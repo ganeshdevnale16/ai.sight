@@ -237,3 +237,5 @@ ol.bp .v{font-size:12px;color:var(--muted)}
 .cm-add{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;align-items:end;margin-top:12px;padding-top:12px;border-top:1px solid var(--rule)}
 .cm-add .actions{grid-column:1/-1}
 #cmList table{width:100%}
+.test-out.err{display:block;white-space:pre-wrap;word-break:break-word;max-width:100%;font-size:12.5px;line-height:1.45;margin-top:6px}
+.test-out.ok{word-break:break-all}
