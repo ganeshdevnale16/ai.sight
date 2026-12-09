@@ -1,4 +1,8 @@
 /* InsightDesk front end — plain JS, no build step. */
+window.addEventListener("error", () => {
+  const t = document.getElementById("toast");
+  if (t) { t.textContent = "Part of the page failed to load. Press Ctrl+Shift+R (Cmd+Shift+R on Mac) to reload it."; t.className = "toast err"; t.hidden = false; }
+});
 (() => {
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -539,9 +543,8 @@
     const del = e.target.dataset.cmdel, t = e.target.dataset.cmtest;
     if (del != null) { S.custom.splice(+del, 1); renderCustom(); toast("Removed — press Save settings to apply"); }
     if (t != null) {
-      const m = S.custom[+t], out = $(`#cmt-${t}`); out.className = "test-out"; out.textContent = "Testing…";
-      try { const r = await api("/api/settings/test", { method: "POST", json: { provider: "custom:" + m.id, draft: m.api_key ? { api_key: m.api_key } : null } }); out.className = "test-out ok"; out.textContent = `OK in ${r.seconds}s`; }
-      catch (err) { out.className = "test-out err"; out.textContent = err.message; }
+      const m = S.custom[+t];
+      await runTest(e.target, $(`#cmt-${t}`), { provider: "custom:" + m.id, draft: m.api_key ? { api_key: m.api_key } : null });
     }
   });
   $("#cmPreset").addEventListener("change", (e) => {
@@ -550,10 +553,9 @@
   });
   const cmDraft = () => ({ name: $("#cmName").value.trim(), base_url: $("#cmBase").value.trim(), model: $("#cmModel").value.trim(), api_key: $("#cmKey").value.trim() });
   $("#cmTest").addEventListener("click", async () => {
-    const d = cmDraft(), out = $("#cmOut"); out.className = "test-out"; out.textContent = "Testing…";
-    if (!d.base_url || !d.model) { out.className = "test-out err"; out.textContent = "Base URL and model are needed"; return; }
-    try { const r = await api("/api/settings/test", { method: "POST", json: { provider: "custom:__draft__", draft: d } }); out.className = "test-out ok"; out.textContent = `Connected in ${r.seconds}s`; }
-    catch (e) { out.className = "test-out err"; out.textContent = e.message; }
+    const d = cmDraft(), out = $("#cmOut");
+    if (!d.base_url || !d.model) { out.className = "test-out err"; out.textContent = "✗ FAILED — enter a base URL and a model name first"; return; }
+    await runTest($("#cmTest"), out, { provider: "custom:__draft__", draft: d });
   });
   $("#cmAdd").addEventListener("click", () => {
     const d = cmDraft();
@@ -593,18 +595,37 @@
   const draftFor = (p) => p === "claude" ? { api_key: $("#sClaudeKey").value, model: $("#sClaudeModel").value }
     : p === "azure_openai" ? { api_key: $("#sAzKey").value, endpoint: $("#sAzEndpoint").value, deployment: $("#sAzDeploy").value, api_version: $("#sAzVersion").value }
     : { api_key: $("#sFdKey").value, endpoint: $("#sFdEndpoint").value, deployment: $("#sFdDeploy").value, api_style: $("#sFdStyle").value, api_version: $("#sFdVersion").value };
-  $$("[data-test]").forEach((b) => b.addEventListener("click", async () => {
+  // Test buttons: always end with a clear PASSED or FAILED line.
+  async function runTest(btn, out, payload) {
     if ($("#adminToken").value) sessionStorage.setItem("adminToken", $("#adminToken").value);
-    const out = $(`#test-${b.dataset.test}`); out.className = "test-out"; out.textContent = "Testing…";
+    btn.disabled = true;
+    out.className = "test-out"; out.textContent = "Testing… (up to a minute)";
+    const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 150000);
     try {
-      const r = await api("/api/settings/test", { method: "POST", json: { provider: b.dataset.test, draft: draftFor(b.dataset.test) } });
-      out.className = "test-out ok";
-      out.textContent = `Connected in ${r.seconds}s · ${r.base_url || ""}`;
-      if (r.api_style) {
-        $("#sFdStyle").value = r.api_style;
-        out.textContent += ` · route: ${r.api_style}${r.saved_style ? " (remembered)" : " — press Save settings to keep it"}`;
+      const res = await fetch("/api/settings/test", { method: "POST", credentials: "same-origin", signal: ctrl.signal,
+        headers: { "Content-Type": "application/json", ...(sessionStorage.getItem("adminToken") ? { "X-Admin-Token": sessionStorage.getItem("adminToken") } : {}) },
+        body: JSON.stringify(payload) });
+      let body = null; try { body = await res.json(); } catch (_) {}
+      if (res.status === 401) { out.className = "test-out err"; out.textContent = "✗ FAILED — you are signed out. Refresh the page and sign in."; return null; }
+      if (!res.ok) {
+        const msg = body && body.detail ? (typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail)) : `Server error ${res.status} ${res.statusText}`;
+        out.className = "test-out err"; out.textContent = "✗ FAILED — " + msg; return null;
       }
-    } catch (e) { out.className = "test-out err"; out.textContent = e.message; }
+      out.className = "test-out ok"; out.textContent = `✓ PASSED — the model replied in ${body.seconds}s` + (body.model ? ` · ${body.model}` : "") + (body.base_url ? `\n${body.base_url}` : "");
+      return body;
+    } catch (e) {
+      out.className = "test-out err";
+      out.textContent = "✗ FAILED — " + (e.name === "AbortError" ? "no answer within 2.5 minutes. Check the endpoint address and network access." : `could not reach this app's server (${e.message}).`);
+      return null;
+    } finally { clearTimeout(t); btn.disabled = false; }
+  }
+  $$("[data-test]").forEach((b) => b.addEventListener("click", async () => {
+    const p = b.dataset.test, out = $(`#test-${p}`);
+    const r = await runTest(b, out, { provider: p, draft: draftFor(p) });
+    if (r && r.api_style) {
+      $("#sFdStyle").value = r.api_style;
+      out.textContent += `\nRoute: ${r.api_style}${r.saved_style ? " (remembered)" : " — press Save settings to keep it"}`;
+    }
   }));
 
   // ------------------------------------------------------------ boot
