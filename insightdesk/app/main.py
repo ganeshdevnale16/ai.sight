@@ -557,9 +557,27 @@ def health():
 
 
 STATIC = BASE_DIR / "static"
-app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+class FreshStatic(StaticFiles):
+    """Browsers must re-check app.js / app.css after every deploy (an old cached script breaks the new page)."""
+    async def get_response(self, path, scope):
+        resp = await super().get_response(path, scope)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
+app.mount("/static", FreshStatic(directory=STATIC), name="static")
+
+
+def _asset_version() -> str:
+    return str(int(max((STATIC / f).stat().st_mtime for f in ("app.js", "app.css", "index.html"))))
 
 
 @app.get("/")
 def index():
-    return FileResponse(STATIC / "index.html")
+    # version stamp on the script and styles, so a new deploy is never mixed with an old cached file
+    v = _asset_version()
+    page = (STATIC / "index.html").read_text(encoding="utf-8") \
+        .replace('/static/app.js"', f'/static/app.js?v={v}"').replace('/static/app.css"', f'/static/app.css?v={v}"')
+    return HTMLResponse(page, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
