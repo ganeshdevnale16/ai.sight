@@ -73,10 +73,14 @@ def apply_noise_gate(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
     reason = pd.Series("", index=df.index, dtype=object)
 
+    # blank rows stay in the data (never deleted) but cannot count as coverage
+    empty = text.str.strip().eq("")
+    reason[empty] = "Empty row"
+
     # duplicates (same URL, or same author + identical text)
     dup_url = df["url"].notna() & df["url"].duplicated(keep="first")
     dup_text = (norm.str.len() > 0) & pd.Series(list(zip(df["author"], norm)), index=df.index).duplicated(keep="first")
-    reason[dup_url | dup_text] = "Duplicate"
+    reason[(reason == "") & (dup_url | dup_text)] = "Duplicate"
 
     # bot / automated: same normalised text posted by >=3 distinct authors, or template replies
     # Only social posts: syndicated news (same wire story across outlets) is legitimate coverage.

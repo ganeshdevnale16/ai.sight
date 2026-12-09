@@ -1,12 +1,27 @@
 # InsightDesk — AI reputation intelligence reports
 
-Upload a social-listening / media export (Signal AI, Meltwater, Brandwatch, Talkwalker or any CSV/Excel), and InsightDesk:
+Upload one or more social-listening / media exports (Signal AI, Meltwater, Brandwatch, Talkwalker or any CSV/Excel), and InsightDesk:
 
-1. **Cleans it** — the Step 0 relevance & noise gate (duplicates, spam, bots, pure noise, contentless replies, brand mismatch, job/ticker noise). Nothing is deleted; every removed row keeps its reason in a queryable *excluded bin*.
-2. **Analyses it** — perception lenses, sentiment (NSS / reach-weighted NSSw), emotions, momentum (velocity z), priority, weekly trajectory, spikes, share of voice vs peers, and the advanced formulas (C, E, journalist trend, V, PT, R).
-3. **Writes a report** — Claude or Azure OpenAI writes the narrative from the computed figures; every number in the narrative is checked back against the data.
-4. **Copies any report layout** — upload a sample report (PDF, PowerPoint, Word, Excel or an image). The AI reads its sections, KPIs and charts and maps them to your new data; KPIs the new data can't support are marked, not faked.
-5. **Answers questions** — the *Ask the data* tab is a chat that calculates answers with a safe query engine and shows how each answer was worked out.
+1. **Keeps every row and cleans it** — the Step 0 relevance & noise gate (duplicates, spam, bots, pure noise, contentless replies, brand mismatch, job/ticker noise) *flags* rows; it never deletes them. Blank rows are kept (flagged *Empty row*), all Excel sheets with the same layout are stacked, and every analysis ends with a row check: rows read = rows stored, or nothing is saved. Each row keeps its line number in the original file (`source_row`).
+2. **Combines all shared datasets** — every upload is also stacked into one *All datasets — combined* dataset (with a `dataset` column). It refreshes itself when a file is uploaded, re-run or deleted. Items that appear in several files are kept and marked *Duplicate* so they are not double-counted.
+3. **Finds insights dynamically** — the *Insights* tab lists findings computed from the rows: trends, sentiment shifts, dataset-to-dataset gaps, overlaps, rising topics, spikes, brand gaps, author concentration, and values of *your own extra columns* that stand out. *Explain with AI* writes a short briefing from them.
+4. **Analyses it** — perception lenses, sentiment (NSS / reach-weighted NSSw), emotions, momentum (velocity z), priority, weekly trajectory, spikes, share of voice vs peers, and the advanced formulas (C, E, journalist trend, V, PT, R).
+5. **Writes one report format** — the built-in reputation risk scan, now with a *Key insights* section (and a per-dataset table when combined). Any connected AI writes the narrative from the computed figures; every number in the narrative is checked back against the data. (Report-from-a-sample layouts are no longer offered in the app.)
+6. **Answers questions** — the *Ask the data* tab calculates answers from every row with a safe query engine and shows how each answer was worked out. Any original column of the uploaded files can be queried (as `col:<name>`), and on the combined dataset questions run across all shared files.
+
+## AI connections
+
+Pick the AI for every action (report, insight briefing, chat, AI classification). Configure any of these in **Settings**:
+
+| Connection | What to enter | Notes |
+|---|---|---|
+| Claude (Anthropic) | API key, model | |
+| Azure OpenAI | endpoint, deployment, API version, key | classic `AzureOpenAI` client |
+| **Microsoft Foundry** | endpoint, model deployment name, key | Paste the resource or project endpoint from the Foundry portal (`https://<res>.openai.azure.com/`, `https://<res>.services.ai.azure.com/`, or `…/api/projects/<p>`). Requests go to the OpenAI v1 route `/openai/v1/`, which serves OpenAI models *and* third-party models deployed in Foundry (DeepSeek, Llama, Mistral, Grok, Phi…). An endpoint ending in `/models` uses the older model-inference route with `api-version`. Settings shows the exact URL used. |
+| **Third-party models** (any number) | name, base URL, model, key | Any OpenAI-compatible API — presets for OpenAI, Gemini, Mistral, DeepSeek, Groq, Together, OpenRouter, xAI, Fireworks, local Ollama (no key needed for localhost). |
+
+*Test connection* checks what is typed in the form before you save. Keys are encrypted at rest and only ever shown masked.
+Models that don't support function calling still answer questions: the app switches to a JSON tool protocol automatically. Reasoning models that reject `max_tokens` or `temperature` are adapted to automatically.
 
 ---
 
@@ -48,8 +63,9 @@ plus env var `DATA_DIR=/var/data`.
 - Environment variables (`ANTHROPIC_API_KEY`, `AZURE_OPENAI_*`) work as fallbacks.
 - `APP_PASSWORD` shows a sign-in screen (signed, HttpOnly session cookie, 5 wrong tries → 5-minute lockout). `ADMIN_TOKEN` (optional) is additionally required to change keys in Settings. Scripts can send the password as header `X-Access-Token`.
 - Recommended for production: set `ANTHROPIC_API_KEY` and `AZURE_OPENAI_API_KEY` (plus endpoint/deployment/version) as server environment variables. Both models are then available to every user without anyone entering keys.
-- **The user chooses the model for every AI action.** Clicking *Create report*, *Learn this layout*, or re-running with AI classification opens a dialog: Claude (Anthropic) or OpenAI (Azure). An option is greyed out if its key isn't set on the server. The chat has its own "Answer with" picker. Each report records which model wrote it.
-- The API enforces this too: `POST /api/reports` and `POST /api/templates` reject requests without `provider` = `claude` or `azure_openai`.
+- Environment variables also work: `ANTHROPIC_API_KEY`; `AZURE_OPENAI_*`; `FOUNDRY_ENDPOINT`, `FOUNDRY_DEPLOYMENT`, `FOUNDRY_API_KEY`; and one third-party model via `THIRD_PARTY_NAME`, `THIRD_PARTY_BASE_URL`, `THIRD_PARTY_MODEL`, `THIRD_PARTY_API_KEY`.
+- **The user chooses the model for every AI action.** Clicking *Create report*, *Explain with AI*, or re-running with AI classification opens a dialog listing every connection; ones without a key are greyed out. The chat has its own "Answer with" picker. Each report records which model wrote it.
+- The API enforces this too: `POST /api/reports` rejects requests whose `provider` is not a known connection id (`claude`, `azure_openai`, `foundry`, or `custom:<id>`).
 
 ## Architecture
 
@@ -62,11 +78,12 @@ app/
   cleaning.py      Step 0 noise gate + Actionability score
   enrich.py        optional AI classification of a sample (sentiment, emotion, lenses, emergent topics)
   analytics.py     all calculations → facts pack + metric catalog
+  insights.py      dynamic insights from the rows (+ AI briefing over them)
   query_engine.py  safe JSON query language (no code execution) used by chat and templates
   reporting.py     blueprints, data resolution, narrative writing, number check, HTML rendering
   template_extract.py   read sample reports (PDF text + page images, PPTX incl. chart data, DOCX, XLSX, images)
   chat.py          tool-calling Q&A
-  llm.py           one interface for Claude and Azure OpenAI (text, vision, tool use, JSON)
+  llm.py           one interface for Claude, Azure OpenAI, Microsoft Foundry and any OpenAI-compatible model
   storage.py       SQLite: settings, datasets, reports, templates, chat
 ```
 
@@ -102,7 +119,9 @@ Proxies to be aware of: relevance uses brand-term matching rather than embedding
 
 ## API
 
-Interactive docs at `/api/docs`. Main routes: `POST /api/datasets` (upload), `POST /api/datasets/{id}/config` (re-run), `GET /api/datasets/{id}/rows|export|facts`, `POST /api/reports`, `GET /api/reports/{id}/html`, `POST /api/templates`, `POST /api/chat/{id}`, `GET /api/jobs/{id}`, `GET/POST /api/settings`.
+Interactive docs at `/api/docs`. Main routes: `POST /api/datasets` (upload), `POST /api/datasets/{id}/config` (re-run), `GET /api/datasets/{id}/rows|export|facts|insights`, `POST /api/datasets/{id}/insights/explain`, `POST /api/combined` (build/refresh the combined dataset), `POST /api/reports`, `GET /api/reports/{id}/html`, `POST /api/chat/{id}`, `GET /api/jobs/{id}`, `GET/POST /api/settings`, `POST /api/settings/test`.
+
+Datasets analysed before this version still open; re-run them once (Analysis settings → Re-run) to get insights and original-column questions.
 
 ## Next steps worth considering
 

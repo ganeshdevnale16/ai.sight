@@ -25,5 +25,12 @@ DEFAULT_AZURE_API_VERSION = os.getenv("AZURE_OPENAI_API_VERSION", "2025-03-01-pr
 DEFAULT_AZURE_DEPLOYMENT = os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4o")
 DEFAULT_AZURE_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT", "")
 
+# Microsoft Foundry: one endpoint for OpenAI and third-party models deployed in the Foundry resource.
+# Endpoint examples: https://<resource>.openai.azure.com/  ·  https://<resource>.services.ai.azure.com/
+#                    https://<resource>.services.ai.azure.com/api/projects/<project>  ·  .../models (older inference API)
+DEFAULT_FOUNDRY_ENDPOINT = os.getenv("FOUNDRY_ENDPOINT", "")
+DEFAULT_FOUNDRY_DEPLOYMENT = os.getenv("FOUNDRY_DEPLOYMENT", "")
+DEFAULT_FOUNDRY_API_VERSION = os.getenv("FOUNDRY_API_VERSION", "2024-05-01-preview")  # only for the /models route
+
 # Free hosting (e.g. Render free plan): local files vanish on restart. Shows a warning in the app.
 EPHEMERAL_STORAGE = os.getenv("EPHEMERAL_STORAGE", "").lower() in ("1", "true", "yes")

@@ -9,7 +9,11 @@ from .config import DB_PATH
 from .security import decrypt, encrypt, mask
 
 _lock = threading.RLock()
-SECRET_KEYS = {"anthropic_api_key", "azure_openai_api_key"}
+SECRET_KEYS = {"anthropic_api_key", "azure_openai_api_key", "foundry_api_key"}
+
+
+def is_secret(key: str) -> bool:
+    return key in SECRET_KEYS or key.startswith("custom_key_")
 
 SCHEMA = """
 create table if not exists settings(k text primary key, v text, secret integer default 0);
@@ -41,7 +45,7 @@ def new_id() -> str:
 
 # ---------------- settings ----------------
 def set_setting(key: str, value):
-    secret = key in SECRET_KEYS
+    secret = is_secret(key)
     stored = encrypt(value) if (secret and value) else (value if isinstance(value, str) else json.dumps(value))
     with _lock, _conn() as c:
         c.execute("insert or replace into settings(k, v, secret) values(?,?,?)", (key, stored, int(secret)))
