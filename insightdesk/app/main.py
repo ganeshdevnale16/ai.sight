@@ -21,7 +21,7 @@ from . import chat, pipeline, query_engine, storage
 from .config import (ADMIN_TOKEN, APP_PASSWORD, EPHEMERAL_STORAGE, SESSION_HOURS, BASE_DIR, DEFAULT_AZURE_API_VERSION, DEFAULT_AZURE_DEPLOYMENT,
                      DEFAULT_AZURE_ENDPOINT, DEFAULT_CLAUDE_MODEL, DEFAULT_FOUNDRY_API_VERSION, MAX_UPLOAD_MB, UPLOAD_DIR)
 from .llm import (PRESETS, LLMError, connections, custom_models, default_provider, foundry_base_url, get_provider,
-                  is_known, provider_status)
+                  is_known, provider_status, test_connection)
 from .security import check_password, make_session, valid_session
 from .taxonomy import DEFAULT_LENSES
 
@@ -247,12 +247,15 @@ async def test_provider(request: Request):
     """Test a saved connection, or an unsaved one from the form (`draft`)."""
     body = await request.json()
     import anyio
-    p = get_provider(body.get("provider"), body.get("draft") or None)
-    t0 = time.time()
-    out = await anyio.to_thread.run_sync(p.ping)
-    info = {"ok": True, "reply": out.strip()[:40], "seconds": round(time.time() - t0, 2), "model": p.model}
-    if getattr(p, "base_url", None):
-        info["base_url"] = p.base_url
+    name, draft = body.get("provider"), body.get("draft") or None
+    info = await anyio.to_thread.run_sync(lambda: test_connection(name, draft))
+    # Foundry on "Automatic": remember the route that answered, so reports and chat use it too
+    if name == "foundry" and info.get("api_style"):
+        s = storage.get_settings()
+        same_ep = not (draft or {}).get("endpoint") or (draft or {}).get("endpoint", "").strip() == (s.get("foundry_endpoint") or "")
+        if same_ep and (s.get("foundry_api_style") or "auto") == "auto":
+            storage.set_setting("foundry_api_style", info["api_style"])
+            info["saved_style"] = True
     return info
 
 

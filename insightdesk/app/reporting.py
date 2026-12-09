@@ -543,7 +543,7 @@ def _md(text):
     for b in blocks:
         lines = [l for l in b.split("\n") if l.strip()]
         if lines and all(re.match(r"\s*[-•]\s+", l) for l in lines):
-            out.append("<ul>" + "".join(f"<li>{re.sub(r'^\s*[-•]\s+', '', l)}</li>" for l in lines) + "</ul>")
+            out.append("<ul>" + "".join("<li>" + re.sub(r"^\s*[-•]\s+", "", l) + "</li>" for l in lines) + "</ul>")
         else:
             out.append("<p>" + "<br>".join(lines) + "</p>")
     return "".join(out)
