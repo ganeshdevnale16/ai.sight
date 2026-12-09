@@ -31,3 +31,17 @@ services:
         value: gpt-4o
       - key: AZURE_OPENAI_API_VERSION
         value: 2025-03-01-preview
+      - key: FOUNDRY_ENDPOINT         # Microsoft Foundry resource or project endpoint (optional)
+        sync: false
+      - key: FOUNDRY_DEPLOYMENT       # model deployment name in Foundry, e.g. gpt-4.1 or DeepSeek-V3
+        sync: false
+      - key: FOUNDRY_API_KEY
+        sync: false
+      - key: THIRD_PARTY_NAME         # optional: one OpenAI-compatible third-party model (more can be added in Settings)
+        sync: false
+      - key: THIRD_PARTY_BASE_URL
+        sync: false
+      - key: THIRD_PARTY_MODEL
+        sync: false
+      - key: THIRD_PARTY_API_KEY
+        sync: false

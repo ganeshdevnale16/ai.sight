@@ -4,6 +4,8 @@ from __future__ import annotations
 import io
 import json
 import logging
+import os
+import re
 import shutil
 import threading
 import time
@@ -17,8 +19,9 @@ from fastapi.staticfiles import StaticFiles
 
 from . import chat, pipeline, query_engine, storage
 from .config import (ADMIN_TOKEN, APP_PASSWORD, EPHEMERAL_STORAGE, SESSION_HOURS, BASE_DIR, DEFAULT_AZURE_API_VERSION, DEFAULT_AZURE_DEPLOYMENT,
-                     DEFAULT_AZURE_ENDPOINT, DEFAULT_CLAUDE_MODEL, MAX_UPLOAD_MB, UPLOAD_DIR)
-from .llm import LLMError, default_provider, get_provider, provider_status
+                     DEFAULT_AZURE_ENDPOINT, DEFAULT_CLAUDE_MODEL, DEFAULT_FOUNDRY_API_VERSION, MAX_UPLOAD_MB, UPLOAD_DIR)
+from .llm import (PRESETS, LLMError, connections, custom_models, default_provider, foundry_base_url, get_provider,
+                  is_known, provider_status)
 from .security import check_password, make_session, valid_session
 from .taxonomy import DEFAULT_LENSES
 
@@ -166,6 +169,17 @@ def get_settings():
                              "deployment": s.get("azure_openai_deployment") or DEFAULT_AZURE_DEPLOYMENT,
                              "api_version": s.get("azure_openai_api_version") or DEFAULT_AZURE_API_VERSION},
         },
+        "foundry": {"configured": st.get("foundry", False), "key_masked": s.get("foundry_api_key", ""),
+                    "key_from_env": st.get("foundry", False) and not s.get("foundry_api_key"),
+                    "endpoint": s.get("foundry_endpoint") or os.getenv("FOUNDRY_ENDPOINT", ""),
+                    "deployment": s.get("foundry_deployment") or os.getenv("FOUNDRY_DEPLOYMENT", ""),
+                    "api_style": s.get("foundry_api_style") or "auto",
+                    "api_version": s.get("foundry_api_version") or DEFAULT_FOUNDRY_API_VERSION},
+        "custom_models": [{**{k: m.get(k) for k in ("id", "name", "base_url", "model", "from_env")},
+                           "key_masked": s.get(f"custom_key_{m['id']}", ""),
+                           "configured": st.get("custom:" + m["id"], False)} for m in custom_models(s)],
+        "connections": connections(),
+        "presets": PRESETS,
         "org_name": s.get("org_name") or "",
         "lens_taxonomy": s.get("lens_taxonomy") or DEFAULT_LENSES,
         "admin_required": bool(ADMIN_TOKEN),
@@ -175,12 +189,15 @@ def get_settings():
 @app.post("/api/settings", dependencies=[Depends(require_admin)])
 async def save_settings(request: Request):
     body = await request.json()
+    if "custom_models" in body and isinstance(body["custom_models"], list):
+        _save_custom_models(body["custom_models"])  # validates first, so a bad entry saves nothing else
     plain = {"default_provider", "anthropic_model", "azure_openai_endpoint", "azure_openai_deployment",
-             "azure_openai_api_version", "org_name"}
+             "azure_openai_api_version", "org_name", "foundry_endpoint", "foundry_deployment", "foundry_api_style",
+             "foundry_api_version"}
     for k in plain:
         if k in body and body[k] is not None:
             storage.set_setting(k, str(body[k]).strip())
-    for k in ("anthropic_api_key", "azure_openai_api_key"):
+    for k in ("anthropic_api_key", "azure_openai_api_key", "foundry_api_key"):
         v = body.get(k)
         if v:  # empty means "keep existing"
             storage.set_setting(k, v.strip())
@@ -197,21 +214,80 @@ async def save_settings(request: Request):
     return get_settings()
 
 
-@app.post("/api/settings/test", dependencies=[Depends(require_access)])
+def _slug(text):
+    return (re.sub(r"[^a-z0-9]+", "-", str(text).lower()).strip("-")[:24] or "model") + "-" + uuid.uuid4().hex[:4]
+
+
+def _save_custom_models(items):
+    """Replace the list of third-party models. Keys are stored encrypted; an empty key keeps the saved one."""
+    s = storage.get_settings()
+    old = {m.get("id") for m in (s.get("custom_models") or []) if isinstance(m, dict)}
+    clean = []
+    for it in items:
+        if not isinstance(it, dict) or it.get("from_env"):
+            continue
+        name, base, model = str(it.get("name") or "").strip(), str(it.get("base_url") or "").strip(), str(it.get("model") or "").strip()
+        if not (name and base and model):
+            raise HTTPException(400, "Each third-party model needs a name, a base URL and a model name")
+        if not re.match(r"^https?://", base):
+            raise HTTPException(400, f"Base URL for '{name}' must start with https:// (or http:// for a local server)")
+        cid = it.get("id") if it.get("id") in old else _slug(name)
+        clean.append({"id": cid, "name": name, "base_url": base, "model": model})
+        if it.get("api_key"):
+            storage.set_setting(f"custom_key_{cid}", str(it["api_key"]).strip())
+        if it.get("clear_key"):
+            storage.delete_setting(f"custom_key_{cid}")
+    for gone in old - {m["id"] for m in clean}:
+        storage.delete_setting(f"custom_key_{gone}")
+    storage.set_setting("custom_models", clean)
+
+
+@app.post("/api/settings/test", dependencies=[Depends(require_admin)])
 async def test_provider(request: Request):
+    """Test a saved connection, or an unsaved one from the form (`draft`)."""
     body = await request.json()
-    p = get_provider(body.get("provider"))
+    import anyio
+    p = get_provider(body.get("provider"), body.get("draft") or None)
     t0 = time.time()
-    out = p.ping()
-    return {"ok": True, "reply": out.strip()[:40], "seconds": round(time.time() - t0, 2)}
+    out = await anyio.to_thread.run_sync(p.ping)
+    info = {"ok": True, "reply": out.strip()[:40], "seconds": round(time.time() - t0, 2), "model": p.model}
+    if getattr(p, "base_url", None):
+        info["base_url"] = p.base_url
+    return info
+
+
+@app.post("/api/settings/foundry-url", dependencies=[Depends(require_access)])
+async def foundry_url(request: Request):
+    """Show which URL an endpoint resolves to, so users can check before testing."""
+    body = await request.json()
+    base, style = foundry_base_url(body.get("endpoint", ""), body.get("api_style") or "auto")
+    return {"base_url": base, "style": style}
 
 
 # ------------------------------------------------------------------ datasets
 @app.get("/api/datasets", dependencies=[Depends(require_access)])
 def list_datasets():
-    return [{"id": d["id"], "name": d["name"], "filename": d["filename"], "created_at": d["created_at"],
-             "status": d["status"], "rows": d["meta"].get("rows"), "period": d["meta"].get("period"),
-             "primary_entity": d["meta"].get("primary_entity")} for d in storage.list_datasets()]
+    out = []
+    for d in storage.list_datasets():
+        comb = pipeline.is_combined(d)
+        out.append({"id": d["id"], "name": d["name"], "filename": d["filename"], "created_at": d["created_at"],
+                    "status": d["status"], "rows": d["meta"].get("rows"), "period": d["meta"].get("period"),
+                    "primary_entity": d["meta"].get("primary_entity"), "kind": "combined" if comb else "file",
+                    "sources": d["meta"].get("sources") if comb else None,
+                    "stale": pipeline.is_stale(d) if comb else False,
+                    "insight_count": d["meta"].get("insight_count")})
+    # combined first, then newest uploads
+    return sorted(out, key=lambda x: (x["kind"] != "combined", -x["created_at"]))
+
+
+@app.post("/api/combined", dependencies=[Depends(require_access)])
+def build_combined():
+    """Create (or refresh) the 'All datasets — combined' dataset from every analysed upload."""
+    files = [d for d in storage.list_datasets() if not pipeline.is_combined(d) and d["status"] == "ready"]
+    if not files:
+        raise HTTPException(400, "Upload and analyse at least one dataset first")
+    d = pipeline.combined_dataset(create=True)
+    return {"dataset_id": d["id"], "job_id": start_job("combine", pipeline.analyse, d["id"])}
 
 
 @app.post("/api/datasets", dependencies=[Depends(require_access)])
@@ -223,7 +299,7 @@ def upload_dataset(file: UploadFile = File(...), name: str = Form(""), config: s
     cfg.setdefault("theta", 0.5)
     did = storage.create_dataset(name or Path(file.filename).stem, file.filename, cfg)
     ext = _save_upload(file, pipeline.ds_dir(did) / f"raw{Path(file.filename).suffix.lower()}", DATA_EXT)
-    jid = start_job("analyse", pipeline.analyse, did)
+    jid = start_job("analyse", pipeline.analyse_then_combine, did)
     return {"dataset_id": did, "job_id": jid}
 
 
@@ -243,9 +319,11 @@ async def update_config(did: str, request: Request):
     body = await request.json()
     allowed = {"mapping_overrides", "primary_entity", "brand_terms", "exclude_terms", "owned_handles", "frame_terms",
                "theta", "ai_enrich", "ai_sample", "provider", "bot_min_authors"}
+    if body.get("ai_enrich") and not is_known(body.get("provider")):
+        raise HTTPException(400, "Choose which AI classifies the sample")
     cfg = {**d["config"], **{k: v for k, v in body.items() if k in allowed}}
     storage.update_dataset(did, config=cfg)
-    return {"job_id": start_job("analyse", pipeline.analyse, did)}
+    return {"job_id": start_job("analyse", pipeline.analyse_then_combine, did)}
 
 
 @app.get("/api/datasets/{did}/facts", dependencies=[Depends(require_access)])
@@ -256,8 +334,10 @@ def get_facts(did: str):
         raise HTTPException(404, "Analysis not available yet")
 
 
-def _rows_frame(did, which, reason, q):
+def _rows_frame(did, which, reason, q, dataset=""):
     df = pipeline.load_frame(did)
+    if dataset and "dataset" in df:
+        df = df[df["dataset"] == dataset]
     if which == "excluded":
         df = df[~df["actionable"]]
         if reason:
@@ -272,23 +352,24 @@ def _rows_frame(did, which, reason, q):
 
 
 @app.get("/api/datasets/{did}/rows", dependencies=[Depends(require_access)])
-def get_rows(did: str, set: str = "actionable", reason: str = "", q: str = "", offset: int = 0, limit: int = 50):
-    df = _rows_frame(did, set, reason, q)
-    cols = ["date", "platform", "entity", "author", "author_type", "sentiment", "engagement", "reach", "lenses",
-            "emotion", "actionability", "exclude_reason", "text", "url"]
+def get_rows(did: str, set: str = "all", reason: str = "", q: str = "", offset: int = 0, limit: int = 50,
+             dataset: str = ""):
+    df = _rows_frame(did, set, reason, q, dataset)
+    cols = ["dataset", "source_row", "date", "platform", "entity", "author", "author_type", "sentiment", "engagement",
+            "reach", "lenses", "emotion", "actionability", "exclude_reason", "text", "url"]
     page = df.iloc[offset: offset + min(limit, 200)]
     rows = []
     for _, r in page.iterrows():
         rows.append({c: (r[c].strftime("%Y-%m-%d %H:%M") if c == "date" and hasattr(r[c], "strftime") else
                          ({1.0: "Positive", 0.0: "Neutral", -1.0: "Negative"}.get(r[c], "Unscored") if c == "sentiment" else
                           (list(r[c]) if c == "lenses" else (None if (not isinstance(r[c], (list, str)) and str(r[c]) in ("nan", "NaT", "<NA>")) else
-                           (float(r[c]) if c in ("engagement", "reach", "actionability") else str(r[c]))))))
+                           (float(r[c]) if c in ("engagement", "reach", "actionability", "source_row") else str(r[c]))))))
                      for c in cols if c in r})
     return {"total": int(len(df)), "rows": rows}
 
 
 @app.get("/api/datasets/{did}/export", dependencies=[Depends(require_access)])
-def export_rows(did: str, set: str = "actionable"):
+def export_rows(did: str, set: str = "all"):
     df = _rows_frame(did, set, "", "")
     out = df.drop(columns=[c for c in ("row_id",) if c in df]).copy()
     for c in ("lenses", "flags"):
@@ -303,9 +384,37 @@ def export_rows(did: str, set: str = "actionable"):
 
 @app.delete("/api/datasets/{did}", dependencies=[Depends(require_access)])
 def delete_dataset(did: str):
+    was_file = not pipeline.is_combined(storage.get_dataset(did) or {})
     storage.delete_dataset(did)
     shutil.rmtree(pipeline.ds_dir(did), ignore_errors=True)
-    return {"ok": True}
+    job = None
+    if was_file and pipeline.combined_dataset():
+        job = start_job("combine", lambda log: pipeline.refresh_combined(log))
+    return {"ok": True, "job_id": job}
+
+
+# ------------------------------------------------------------------ insights
+@app.get("/api/datasets/{did}/insights", dependencies=[Depends(require_access)])
+def get_insights(did: str):
+    try:
+        f = pipeline.load_facts(did)
+    except FileNotFoundError:
+        raise HTTPException(404, "Analysis not available yet")
+    m = f.get("meta", {})
+    return {"insights": f.get("insights") or [], "datasets": m.get("datasets") or [],
+            "period": [m.get("period_start"), m.get("period_end")], "combined": bool(m.get("combined"))}
+
+
+@app.post("/api/datasets/{did}/insights/explain", dependencies=[Depends(require_access)])
+async def explain_insights(did: str, request: Request):
+    body = await request.json()
+    if not is_known(body.get("provider")):
+        raise HTTPException(400, "Choose which AI explains the insights")
+    d = storage.get_dataset(did)
+    if not d or d["status"] != "ready":
+        raise HTTPException(400, "Pick a dataset that has finished analysing")
+    import anyio
+    return await anyio.to_thread.run_sync(lambda: pipeline.explain_insights(did, body["provider"], body.get("question", "")))
 
 
 # ------------------------------------------------------------------ reports
@@ -316,11 +425,11 @@ async def create_report(request: Request):
     d = storage.get_dataset(did or "")
     if not d or d["status"] != "ready":
         raise HTTPException(400, "Pick a dataset that has finished analysing")
-    if body.get("provider") not in ("claude", "azure_openai"):
-        raise HTTPException(400, "Choose which AI writes the report: 'claude' or 'azure_openai'")
+    if not is_known(body.get("provider")):
+        raise HTTPException(400, "Choose which AI writes the report (any connection listed in Settings)")
     get_provider(body.get("provider"))  # fail fast if that key is missing
-    jid = start_job("report", pipeline.generate_report, did, body.get("provider"), body.get("template_id"),
-                    body.get("focus", ""))
+    # one report format: the built-in layout; template_id is ignored
+    jid = start_job("report", pipeline.generate_report, did, body.get("provider"), None, body.get("focus", ""))
     return {"job_id": jid}
 
 
@@ -363,8 +472,8 @@ def upload_template(file: UploadFile = File(...), dataset_id: str = Form(...), n
     d = storage.get_dataset(dataset_id)
     if not d or d["status"] != "ready":
         raise HTTPException(400, "Pick a dataset that has finished analysing — the template is mapped to its fields")
-    if provider not in ("claude", "azure_openai"):
-        raise HTTPException(400, "Choose which AI reads the sample: 'claude' or 'azure_openai'")
+    if not is_known(provider):
+        raise HTTPException(400, "Choose which AI reads the sample")
     get_provider(provider)
     dest = UPLOAD_DIR / f"{uuid.uuid4().hex[:10]}{Path(file.filename).suffix.lower()}"
     _save_upload(file, dest, SAMPLE_EXT)
@@ -427,13 +536,15 @@ async def chat_ask(did: str, request: Request):
     if not d or d["status"] != "ready":
         raise HTTPException(400, "Pick a dataset that has finished analysing")
     import anyio
-    df, facts = pipeline.load_frame(did), pipeline.load_facts(did)
-    return await anyio.to_thread.run_sync(lambda: chat.answer(did, q, body.get("provider"), df, facts))
+    if body.get("provider") and not is_known(body["provider"]):
+        raise HTTPException(400, "That AI connection no longer exists. Pick another one.")
+    df, facts, raw = pipeline.load_frame(did), pipeline.load_facts(did), pipeline.load_raw(did)
+    return await anyio.to_thread.run_sync(lambda: chat.answer(did, q, body.get("provider"), df, facts, raw))
 
 
 @app.get("/api/datasets/{did}/fields", dependencies=[Depends(require_access)])
 def fields(did: str):
-    return query_engine.field_profile(query_engine.prepare(pipeline.load_frame(did)))
+    return query_engine.field_profile(query_engine.prepare(pipeline.load_frame(did), pipeline.load_raw(did)))
 
 
 # ------------------------------------------------------------------ static

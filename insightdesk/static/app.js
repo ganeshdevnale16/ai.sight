@@ -8,8 +8,8 @@
   const S = {
     view: "data", datasets: [], ds: null, settings: null,
     provider: localStorage.getItem("provider") || "",
-    rowSet: "actionable", rowOffset: 0, rowTotal: 0,
-    reportId: null, templateId: null, templates: [], tplFile: null, dataFile: null,
+    rowSet: "all", rowOffset: 0, rowTotal: 0,
+    reportId: null, insights: null, insFilter: "",
   };
 
   // ------------------------------------------------------------ api
@@ -92,50 +92,46 @@
     $$(".rail button").forEach((b) => b.classList.toggle("on", b.dataset.view === view));
     $$(".view").forEach((v) => (v.hidden = v.id !== `view-${view}`));
     if (view === "report") loadReports();
-    if (view === "template") loadTemplates();
+    if (view === "insights") loadInsights();
     if (view === "ask") loadChat();
     if (view === "settings") loadSettings();
   }
   $$(".rail button").forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
 
   // ------------------------------------------------------------ model choice
-  const PNAME = { claude: "Claude (Anthropic)", azure_openai: "OpenAI (Azure)" };
-  const configured = () => Object.entries(S.settings?.providers || {}).filter(([, v]) => v.configured).map(([k]) => k);
+  const conns = () => S.settings?.connections || [];
+  const PNAME = new Proxy({}, { get: (_, k) => (conns().find((c) => c.id === k) || {}).name || (typeof k === "string" ? k : "") });
+  const configured = () => conns().filter((c) => c.configured).map((c) => c.id);
 
   function renderProvider() {
-    const st = S.settings?.providers || {};
     const ok = configured();
     if (!ok.includes(S.provider)) S.provider = ok.includes(S.settings?.default_provider) ? S.settings.default_provider : ok[0] || "";
-    $("#railFoot").textContent = ok.length ? "" : "No AI key found on the server. Add one in Settings or as an environment variable.";
+    $("#railFoot").textContent = ok.length ? "" : "No AI connection is set up. Add one in Settings or as an environment variable.";
     const sel = $("#askProv");
-    sel.innerHTML = ["claude", "azure_openai"].map((p) => `<option value="${p}" ${st[p]?.configured ? "" : "disabled"}>${PNAME[p]}${st[p]?.configured ? "" : " — not set up"}</option>`).join("");
+    sel.innerHTML = conns().map((c) => `<option value="${esc(c.id)}" ${c.configured ? "" : "disabled"}>${esc(c.name)}${c.model ? " · " + esc(c.model) : ""}${c.configured ? "" : " — not set up"}</option>`).join("");
     if (S.provider) sel.value = S.provider;
   }
   $("#askProv").addEventListener("change", (e) => { S.provider = e.target.value; localStorage.setItem("provider", S.provider); });
 
-  // Ask the user which model to use. Resolves to "claude" | "azure_openai", or null if cancelled.
+  // Ask the user which AI to use. Resolves to a connection id, or null if cancelled.
   function chooseProvider(title, sub) {
-    const st = S.settings?.providers || {};
-    if (!configured().length) { toast("No AI key is set up on the server. Add one in Settings.", true); return Promise.resolve(null); }
+    if (!configured().length) { toast("No AI connection is set up. Add one in Settings.", true); return Promise.resolve(null); }
     const dlg = $("#provDlg");
     $("#provDlgTitle").textContent = title;
-    $("#provDlgSub").textContent = sub || "Both use the same computed figures; only the writing differs.";
-    $$(".prov-opt", dlg).forEach((b) => {
-      const p = b.dataset.p, on = !!st[p]?.configured;
-      b.disabled = !on;
-      b.classList.toggle("last", p === S.provider);
-      $(`[data-model="${p}"]`, dlg).textContent = p === "claude" ? st.claude?.model || "" : st.azure_openai?.deployment || "";
-      $(`[data-state="${p}"]`, dlg).textContent = on ? (p === S.provider ? "Ready · used last time" : "Ready") : "Not set up on the server";
-    });
+    $("#provDlgSub").textContent = sub || "Every option uses the same computed figures; only the writing differs.";
+    const list = [...conns()].sort((a, b) => (b.configured - a.configured));
+    $("#provOpts").innerHTML = list.map((c) => `<button value="${esc(c.id)}" class="prov-opt ${c.id === S.provider ? "last" : ""}" data-p="${esc(c.id)}" ${c.configured ? "" : "disabled"}>
+        <strong>${esc(c.name)}</strong><span>${esc(c.model || "")}</span>
+        <small>${c.configured ? (c.id === S.provider ? "Ready · used last time" : "Ready") : "Not set up"}</small></button>`).join("");
     return new Promise((resolve) => {
       dlg.addEventListener("close", () => {
         const v = dlg.returnValue;
-        if (v === "claude" || v === "azure_openai") { S.provider = v; localStorage.setItem("provider", v); renderProvider(); resolve(v); }
+        if (v && v !== "cancel" && configured().includes(v)) { S.provider = v; localStorage.setItem("provider", v); renderProvider(); resolve(v); }
         else resolve(null);
       }, { once: true });
       dlg.returnValue = "";
       dlg.showModal();
-      const pre = $(`.prov-opt[data-p="${S.provider}"]`, dlg);
+      const pre = $(`.prov-opt[data-p="${CSS.escape(S.provider || "")}"]`, dlg);
       (pre && !pre.disabled ? pre : $(".prov-opt:not(:disabled)", dlg))?.focus();
     });
   }
@@ -144,7 +140,7 @@
   async function loadDatasets(selectId) {
     S.datasets = await api("/api/datasets");
     const sel = $("#dsSelect");
-    sel.innerHTML = S.datasets.length ? S.datasets.map((d) => `<option value="${d.id}">${esc(d.name)} · ${d.status === "ready" ? fmt(d.rows) + " rows" : d.status}</option>`).join("")
+    sel.innerHTML = S.datasets.length ? S.datasets.map((d) => `<option value="${d.id}">${d.kind === "combined" ? "★ " : ""}${esc(d.name)} · ${d.status === "ready" ? fmt(d.rows) + " rows" + (d.stale ? " (refreshing)" : "") : d.status}</option>`).join("")
       : `<option value="">No dataset yet</option>`;
     const want = selectId || localStorage.getItem("ds") || (S.datasets[0] && S.datasets[0].id);
     if (want && S.datasets.find((d) => d.id === want)) sel.value = want;
@@ -161,9 +157,25 @@
     renderDataset();
     if (S.view === "report") loadReports();
     if (S.view === "ask") loadChat();
+    if (S.view === "insights") loadInsights();
+  }
+  const combinedDs = () => S.datasets.find((d) => d.kind === "combined");
+  const isCombined = () => !!(S.ds && S.ds.config && S.ds.config.combine_of);
+  async function goCombined() {
+    let c = combinedDs();
+    if (!c) {
+      try {
+        const r = await api("/api/combined", { method: "POST" });
+        toast("Combining all datasets…");
+        await waitJob(r.job_id, $("#dataJob"));
+        await loadDatasets(r.dataset_id);
+      } catch (e) { toast(e.message, true); }
+      return;
+    }
+    $("#dsSelect").value = c.id; await selectDataset(c.id);
   }
 
-  const REASON_COLORS = { "Duplicate": "#8A97A6", "Spam & promotional": "#B42318", "Bot & automated": "#7A1A12", "Pure noise": "#A9B4C2",
+  const REASON_COLORS = { "Empty row": "#E4E7EC", "Duplicate": "#8A97A6", "Spam & promotional": "#B42318", "Bot & automated": "#7A1A12", "Pure noise": "#A9B4C2",
     "Contentless engagement": "#C3CBD5", "Off-topic / brand-mismatch": "#B54708", "Non-opinion / factual noise": "#5B6776", "Below actionability threshold": "#D2B48C" };
 
   function renderDataset() {
@@ -178,7 +190,17 @@
     $("#strip").innerHTML = seg.map(([k, v, c]) => `<div style="width:${(100 * v) / tot}%;background:${c}" title="${esc(k)}: ${fmt(v)}">${k === "Actionable" && v / tot > 0.18 ? `<span>${h.signal_rate_pct}% actionable</span>` : ""}</div>`).join("");
     $("#stripLegend").innerHTML = seg.map(([k, v, c]) => `<span><i style="background:${c}"></i>${esc(k)} ${fmt(v)}</span>`).join("");
     const o = m.overview || {};
-    const figs = [["Ingested", fmt(h.total_ingested)], ["Actionable", fmt(h.actionable_items)], ["Focus-brand items", fmt(o.items)],
+    const cn = $("#combNote");
+    if (isCombined()) {
+      const src = m.sources || [];
+      cn.hidden = false;
+      cn.innerHTML = `<strong>Combined dataset</strong> — every row of ${src.length} upload${src.length === 1 ? "" : "s"}: ${src.map((x) => `${esc(x.name)} (${fmt(x.rows)})`).join(", ")}. Refreshes automatically when a file is added, re-run or deleted.`;
+    } else if ((m.notes || []).length) { cn.hidden = false; cn.innerHTML = m.notes.map(esc).join("<br>"); }
+    else cn.hidden = true;
+    const srcSel = $("#srcSel");
+    srcSel.hidden = !isCombined();
+    srcSel.innerHTML = `<option value="">All datasets</option>` + (m.sources || []).map((x) => `<option value="${esc(x.name)}">${esc(x.name)}</option>`).join("");
+    const figs = [["Rows kept (none deleted)", fmt(h.total_ingested)], ["Actionable", fmt(h.actionable_items)], ["Focus-brand items", fmt(o.items)],
       ["Negative share", o.neg_share_pct != null ? o.neg_share_pct + "%" : "—", "neg"], ["Net sentiment (reach-wtd)", o.nssw != null ? (o.nssw > 0 ? "+" : "") + o.nssw : "—"],
       ["Social engagement / post", fmt(o.eng_per_post, 1)]];
     $("#figs").innerHTML = figs.map(([a, b, c]) => `<div><dt>${a}</dt><dd class="${c || ""}">${b}</dd></div>`).join("");
@@ -238,6 +260,7 @@
     loadRows();
   }));
   $("#reasonSel").addEventListener("change", () => { S.rowOffset = 0; loadRows(); });
+  $("#srcSel").addEventListener("change", () => { S.rowOffset = 0; loadRows(); });
   let searchT; $("#rowSearch").addEventListener("input", () => { clearTimeout(searchT); searchT = setTimeout(() => { S.rowOffset = 0; loadRows(); }, 300); });
   $("#prevBtn").addEventListener("click", () => { S.rowOffset = Math.max(0, S.rowOffset - 50); loadRows(); });
   $("#nextBtn").addEventListener("click", () => { if (S.rowOffset + 50 < S.rowTotal) { S.rowOffset += 50; loadRows(); } });
@@ -245,14 +268,15 @@
 
   async function loadRows() {
     if (!S.ds || S.ds.status !== "ready") { $("#rowsTable").innerHTML = ""; return; }
-    const p = new URLSearchParams({ set: S.rowSet, offset: S.rowOffset, limit: 50, q: $("#rowSearch").value, reason: S.rowSet === "excluded" ? $("#reasonSel").value : "" });
+    const p = new URLSearchParams({ set: S.rowSet, offset: S.rowOffset, limit: 50, q: $("#rowSearch").value, reason: S.rowSet === "excluded" ? $("#reasonSel").value : "",
+      dataset: isCombined() ? $("#srcSel").value : "" });
     const r = await api(`/api/datasets/${S.ds.id}/rows?${p}`);
     S.rowTotal = r.total;
-    const excl = S.rowSet === "excluded";
-    $("#rowsTable").innerHTML = `<tr><th>Date</th><th>Platform</th><th>Author</th><th>Sentiment</th><th>Eng.</th><th>${excl ? "Reason" : "Lenses"}</th><th>Score</th><th>Text</th></tr>` +
-      r.rows.map((x) => `<tr><td>${esc((x.date || "").slice(0, 10))}</td><td>${esc(x.platform)}</td><td>${esc(x.author)}<br><small class="muted">${esc(x.author_type || "")}</small></td>
+    const excl = S.rowSet === "excluded", all = S.rowSet === "all", comb = isCombined();
+    $("#rowsTable").innerHTML = `<tr>${comb ? "<th>Dataset</th>" : ""}<th>Row</th><th>Date</th><th>Platform</th><th>Author</th><th>Sentiment</th><th>Eng.</th><th>${excl ? "Reason" : all ? "Lenses / status" : "Lenses"}</th><th>Score</th><th>Text</th></tr>` +
+      r.rows.map((x) => `<tr>${comb ? `<td class="muted">${esc(x.dataset || "")}</td>` : ""}<td class="muted">${x.source_row != null ? fmt(x.source_row) : ""}</td><td>${esc((x.date || "").slice(0, 10))}</td><td>${esc(x.platform)}</td><td>${esc(x.author)}<br><small class="muted">${esc(x.author_type || "")}</small></td>
         <td class="s-${x.sentiment}">${x.sentiment}</td><td>${fmt(x.engagement)}</td>
-        <td>${excl ? esc(x.exclude_reason) : (x.lenses || []).map((l) => `<span class="tag">${esc(l)}</span>`).join("")}</td>
+        <td>${excl ? esc(x.exclude_reason) : (x.lenses || []).map((l) => `<span class="tag">${esc(l)}</span>`).join("") + (all && x.exclude_reason ? `<span class="tag ex">${esc(x.exclude_reason)}</span>` : "")}</td>
         <td>${x.actionability != null ? Number(x.actionability).toFixed(2) : ""}</td>
         <td class="txt">${x.url ? `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.text)}</a>` : esc(x.text)}</td></tr>`).join("") ||
       `<tr><td colspan="8" class="muted">No rows match.</td></tr>`;
@@ -261,51 +285,120 @@
 
   function renderDsList() {
     $("#dsList").innerHTML = `<tr><th>Name</th><th>File</th><th>Rows</th><th>Period</th><th>Status</th><th></th></tr>` + S.datasets.map((d) =>
-      `<tr class="${S.ds && d.id === S.ds.id ? "on" : ""}"><td>${esc(d.name)}</td><td class="muted">${esc(d.filename)}</td><td>${fmt(d.rows)}</td>
-       <td>${esc((d.period || []).join(" to "))}</td><td>${esc(d.status)}</td>
+      `<tr class="${S.ds && d.id === S.ds.id ? "on" : ""}"><td>${d.kind === "combined" ? "<strong>★ " + esc(d.name) + "</strong>" : esc(d.name)}</td>
+       <td class="muted">${d.kind === "combined" ? `${(d.sources || []).length} datasets` : esc(d.filename)}</td><td>${fmt(d.rows)}</td>
+       <td>${esc((d.period || []).join(" to "))}</td><td>${esc(d.status)}${d.stale ? " · out of date" : ""}</td>
        <td><button class="ghost" data-open="${d.id}">Open</button><button class="ghost danger" data-del="${d.id}">Delete</button></td></tr>`).join("");
+    const c = combinedDs();
+    $("#combineBtn").textContent = c ? (c.stale ? "Refresh combined dataset" : "Rebuild combined dataset") : "Combine all datasets";
+    $("#combineBtn").hidden = !S.datasets.some((d) => d.kind !== "combined" && d.status === "ready");
   }
   $("#dsList").addEventListener("click", async (e) => {
     const o = e.target.dataset.open, del = e.target.dataset.del;
     if (o) { $("#dsSelect").value = o; selectDataset(o); }
-    if (del && confirm("Delete this dataset, its reports and its conversation?")) {
-      await api(`/api/datasets/${del}`, { method: "DELETE" }); localStorage.removeItem("ds"); loadDatasets();
+    if (del && confirm("Delete this dataset, its reports and its conversation? (Other datasets are not affected; the combined dataset is refreshed.)")) {
+      const r = await api(`/api/datasets/${del}`, { method: "DELETE" }); localStorage.removeItem("ds");
+      await loadDatasets();
+      if (r.job_id) watchJob(r.job_id, $("#dataJob"), () => loadDatasets(S.ds?.id));
     }
   });
-
-  // upload
-  function wireDrop(zone, input, onFile) {
-    zone.addEventListener("dragover", (e) => { e.preventDefault(); zone.classList.add("drag"); });
-    zone.addEventListener("dragleave", () => zone.classList.remove("drag"));
-    zone.addEventListener("drop", (e) => { e.preventDefault(); zone.classList.remove("drag"); if (e.dataTransfer.files[0]) onFile(e.dataTransfer.files[0]); });
-    input.addEventListener("change", () => input.files[0] && onFile(input.files[0]));
-  }
-  wireDrop($("#dropzone"), $("#dataFile"), async (file) => {
-    const fd = new FormData(); fd.append("file", file); fd.append("name", $("#dataName").value || file.name.replace(/\.[^.]+$/, ""));
-    fd.append("config", JSON.stringify({}));
-    const box = $("#dataJob"); box.hidden = false; box.innerHTML = `<span class="spin"></span>Uploading ${esc(file.name)}…`;
+  $("#combineBtn").addEventListener("click", async () => {
     try {
-      const r = await api("/api/datasets", { method: "POST", body: fd });
-      $("#dataName").value = "";
+      const r = await api("/api/combined", { method: "POST" });
       await loadDatasets(r.dataset_id);
-      watchJob(r.job_id, box, () => loadDatasets(r.dataset_id));
-    } catch (e) { box.classList.add("err"); box.textContent = e.message; }
+      watchJob(r.job_id, $("#dataJob"), () => loadDatasets(r.dataset_id));
+    } catch (e) { toast(e.message, true); }
   });
 
-  // ------------------------------------------------------------ reports
-  async function loadTemplatesInto(sel) {
-    S.templates = await api("/api/templates");
-    const cur = sel.value;
-    sel.innerHTML = `<option value="">Reputation risk scan (built in)</option>` + S.templates.map((t) => `<option value="${t.id}">${esc(t.name)} (from ${esc(t.source_filename || "sample")})</option>`).join("");
-    if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+  // upload (one or many files; each becomes a dataset, then all are combined)
+  function wireDrop(zone, input, onFiles) {
+    zone.addEventListener("dragover", (e) => { e.preventDefault(); zone.classList.add("drag"); });
+    zone.addEventListener("dragleave", () => zone.classList.remove("drag"));
+    zone.addEventListener("drop", (e) => { e.preventDefault(); zone.classList.remove("drag"); if (e.dataTransfer.files.length) onFiles([...e.dataTransfer.files]); });
+    input.addEventListener("change", () => { if (input.files.length) onFiles([...input.files]); input.value = ""; });
   }
+  const waitJob = (id, box) => new Promise((res) => {
+    watchJob(id, box, res);
+    const t = setInterval(async () => { const j = await api(`/api/jobs/${id}`).catch(() => null); if (!j || j.status !== "running") { clearInterval(t); res(); } }, 2500);
+  });
+  wireDrop($("#dropzone"), $("#dataFile"), async (files) => {
+    const box = $("#dataJob"); box.hidden = false; box.classList.remove("err");
+    const many = files.length > 1;
+    let last = null;
+    for (const [n, file] of files.entries()) {
+      const fd = new FormData(); fd.append("file", file);
+      fd.append("name", (!many && $("#dataName").value) || file.name.replace(/\.[^.]+$/, ""));
+      fd.append("config", JSON.stringify({}));
+      box.innerHTML = `<span class="spin"></span>Uploading ${esc(file.name)}${many ? ` (${n + 1} of ${files.length})` : ""}…`;
+      try {
+        const r = await api("/api/datasets", { method: "POST", body: fd });
+        last = r.dataset_id;
+        await loadDatasets(r.dataset_id);
+        await waitJob(r.job_id, box);
+      } catch (e) { box.classList.add("err"); box.textContent = `${file.name}: ${e.message}`; return; }
+    }
+    $("#dataName").value = "";
+    await loadDatasets(last);
+    if (many) toast(`${files.length} files analysed and combined`);
+  });
 
+  // ------------------------------------------------------------ insights
+  const SEV = { high: "High", medium: "Medium", low: "Low", info: "Info" };
+  async function loadInsights() {
+    const grid = $("#insGrid");
+    $("#insAllBtn").hidden = isCombined() || !S.datasets.some((d) => d.kind !== "combined" && d.status === "ready" && d.id !== S.ds?.id);
+    if (!S.ds || S.ds.status !== "ready") { grid.innerHTML = `<div class="empty">Pick an analysed dataset to see its insights.</div>`; $("#insFilters").innerHTML = ""; return; }
+    let r; try { r = await api(`/api/datasets/${S.ds.id}/insights`); } catch (e) { grid.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+    S.insights = r;
+    $("#insLede").textContent = r.combined
+      ? `Findings across all ${r.datasets.length} shared datasets (${r.datasets.map((d) => d.dataset).join(", ")}), computed from every row.`
+      : "Findings discovered automatically from this dataset — trends, shifts, rising topics and the values of your own columns that stand out. Every figure is computed from the rows.";
+    if (!r.insights.length) {
+      grid.innerHTML = `<div class="empty">No insights yet — re-run the analysis on this dataset (Data → Analysis settings → Re-run) to compute them.</div>`;
+      $("#insFilters").innerHTML = ""; return;
+    }
+    const cats = [...new Set(r.insights.map((i) => i.category))];
+    if (!cats.includes(S.insFilter)) S.insFilter = "";
+    $("#insFilters").innerHTML = ["", ...cats].map((c) => `<button class="chip ${c === S.insFilter ? "on" : ""}" data-cat="${esc(c)}">${c ? esc(c) : "All"}</button>`).join("");
+    renderInsights();
+  }
+  function renderInsights() {
+    const list = S.insights.insights.filter((i) => !S.insFilter || i.category === S.insFilter);
+    $("#insGrid").innerHTML = list.map((i) => `<article class="ins sev-${esc(i.severity)}">
+      <div class="ins-top"><span class="ins-cat">${esc(i.category)}</span><span class="badge b-${esc(i.severity)}">${SEV[i.severity] || ""}</span></div>
+      ${i.value ? `<div class="ins-val">${esc(i.value)}</div>` : ""}
+      <h3>${esc(i.title)}</h3><p>${esc(i.text)}</p>
+      ${i.base ? `<div class="muted small">Based on: ${esc(i.base)}</div>` : ""}
+      ${i.evidence ? `<details><summary>Data behind this</summary><div class="scroll"><table><tr>${i.evidence.columns.map((c) => `<th>${esc(c)}</th>`).join("")}</tr>${i.evidence.rows.slice(0, 12).map((row) => `<tr>${row.map((v) => `<td>${esc(typeof v === "number" ? fmt(v, Number.isInteger(v) ? 0 : 1) : v ?? "—")}</td>`).join("")}</tr>`).join("")}</table></div></details>` : ""}
+      ${i.ask ? `<button class="ghost ask-it" data-ask="${esc(i.ask)}">Ask: ${esc(i.ask)}</button>` : ""}
+    </article>`).join("");
+  }
+  $("#insFilters").addEventListener("click", (e) => { const b = e.target.closest("[data-cat]"); if (b) { S.insFilter = b.dataset.cat; loadInsights(); } });
+  $("#insGrid").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-ask]"); if (!b) return;
+    show("ask"); $("#askInput").value = b.dataset.ask; setTimeout(() => $("#askForm").requestSubmit(), 300);
+  });
+  $("#insAllBtn").addEventListener("click", async () => { await goCombined(); loadInsights(); });
+  $("#insExplain").addEventListener("click", async () => {
+    if (!S.ds || S.ds.status !== "ready") return toast("Pick an analysed dataset first", true);
+    const provider = await chooseProvider("Which AI should explain these insights?", "It reads the computed insights and writes a short briefing. It does not change any figure.");
+    if (!provider) return;
+    const box = $("#insBrief"); box.hidden = false; box.innerHTML = `<span class="spin"></span> Writing the briefing…`;
+    try {
+      const r = await api(`/api/datasets/${S.ds.id}/insights/explain`, { method: "POST", json: { provider } });
+      box.innerHTML = md(r.text) + `<div class="meta">Written with ${esc(PNAME[r.provider])}</div>`;
+    } catch (e) { box.innerHTML = `<p class="s-Negative">${esc(e.message)}</p>`; }
+  });
+
+  // ------------------------------------------------------------ reports (one format)
   async function loadReports() {
-    await loadTemplatesInto($("#repTemplate"));
     if (!S.ds) { $("#repList").innerHTML = `<li class="muted">Pick a dataset first.</li>`; return; }
+    $("#repScope").textContent = isCombined()
+      ? `Report format: Reputation risk scan across all shared datasets (${(S.ds.meta.sources || []).map((x) => x.name).join(", ")}), with a key-insights section.`
+      : "Report format: Reputation risk scan, with a key-insights section built from the data.";
     const reps = await api(`/api/reports?dataset_id=${S.ds.id}`);
     $("#repList").innerHTML = reps.map((r) => `<li class="${r.id === S.reportId ? "on" : ""}"><button data-rep="${r.id}">${esc(r.title)}
-      <small>${new Date(r.created_at * 1000).toLocaleString()} · ${r.kind === "template" ? "from sample" : "built in"} · ${PNAME[r.provider] || esc(r.provider)}</small></button></li>`).join("")
+      <small>${new Date(r.created_at * 1000).toLocaleString()} · ${esc(PNAME[r.provider] || r.provider)}</small></button></li>`).join("")
       || `<li class="muted" style="padding:8px 0">No reports yet for this dataset.</li>`;
     if (S.reportId && reps.some((r) => r.id === S.reportId)) openReport(S.reportId);
     else $("#viewer").hidden = true;
@@ -323,8 +416,7 @@
     const un = (q.unverified || []).length;
     const qc = $("#repQc"); qc.className = "qc" + (un ? " warn" : "");
     qc.textContent = `${q.verified ?? 0} of ${q.checked ?? 0} figures traced to data`;
-    $("#qcBody").innerHTML = (un ? `<p>Figures in the narrative that could not be matched to the computed data — review before sharing:</p><ul>${q.unverified.map((u) => `<li><strong>${esc(u.number)}</strong> — “…${esc(u.context)}…”</li>`).join("")}</ul>` : "<p>All checked figures match the computed data.</p>")
-      + ((q.unavailable_kpis || []).length ? `<p>KPIs from the sample that this data cannot support: ${q.unavailable_kpis.map(esc).join(", ")}</p>` : "");
+    $("#qcBody").innerHTML = (un ? `<p>Figures in the narrative that could not be matched to the computed data — review before sharing:</p><ul>${q.unverified.map((u) => `<li><strong>${esc(u.number)}</strong> — “…${esc(u.context)}…”</li>`).join("")}</ul>` : "<p>All checked figures match the computed data.</p>");
   }
 
   $("#genBtn").addEventListener("click", async () => {
@@ -333,7 +425,7 @@
     if (!provider) return;
     const btn = $("#genBtn"); btn.disabled = true;
     try {
-      const r = await api("/api/reports", { method: "POST", json: { dataset_id: S.ds.id, provider, template_id: $("#repTemplate").value || null, focus: $("#repFocus").value } });
+      const r = await api("/api/reports", { method: "POST", json: { dataset_id: S.ds.id, provider, focus: $("#repFocus").value } });
       watchJob(r.job_id, $("#repJob"), (res) => { btn.disabled = false; S.reportId = res.report_id; loadReports(); });
       const poll = setInterval(async () => { const j = await api(`/api/jobs/${r.job_id}`).catch(() => null); if (!j || j.status !== "running") { clearInterval(poll); btn.disabled = false; } }, 2000);
     } catch (e) { btn.disabled = false; toast(e.message, true); }
@@ -343,51 +435,6 @@
   $("#delRep").addEventListener("click", async () => {
     if (!confirm("Delete this report?")) return;
     await api(`/api/reports/${S.reportId}`, { method: "DELETE" }); S.reportId = null; loadReports();
-  });
-
-  // ------------------------------------------------------------ templates
-  wireDrop($("#tplDrop"), $("#tplFile"), (f) => { S.tplFile = f; $("#tplFileName").textContent = `Selected: ${f.name}`; if (!$("#tplName").value) $("#tplName").value = f.name.replace(/\.[^.]+$/, ""); });
-  $("#tplBtn").addEventListener("click", async () => {
-    if (!S.tplFile) return toast("Choose a sample report first", true);
-    if (!S.ds || S.ds.status !== "ready") return toast("Pick an analysed dataset — the layout is mapped onto its fields", true);
-    const provider = await chooseProvider("Which AI should read this sample report?", "It studies the layout, KPIs and charts, then maps them to your data.");
-    if (!provider) return;
-    const fd = new FormData(); fd.append("file", S.tplFile); fd.append("dataset_id", S.ds.id); fd.append("name", $("#tplName").value); fd.append("provider", provider);
-    try {
-      const r = await api("/api/templates", { method: "POST", body: fd });
-      watchJob(r.job_id, $("#tplJob"), (res) => { S.templateId = res.template_id; loadTemplates(); });
-    } catch (e) { toast(e.message, true); }
-  });
-
-  async function loadTemplates() {
-    S.templates = await api("/api/templates");
-    $("#tplList").innerHTML = S.templates.map((t) => `<li class="${t.id === S.templateId ? "on" : ""}"><button data-tpl="${t.id}">${esc(t.name)}<small>${t.section_count} sections · ${esc(t.source_filename || "")}</small></button></li>`).join("")
-      || `<li class="muted" style="padding:8px 0">No saved layouts yet.</li>`;
-    if (S.templateId) openTemplate(S.templateId); else $("#tplDetail").hidden = true;
-  }
-  $("#tplList").addEventListener("click", (e) => { const b = e.target.closest("[data-tpl]"); if (b) openTemplate(b.dataset.tpl); });
-
-  async function openTemplate(id) {
-    S.templateId = id;
-    $$("#tplList li").forEach((li) => li.classList.toggle("on", li.querySelector(`[data-tpl="${id}"]`) != null));
-    let t; try { t = await api(`/api/templates/${id}`); } catch (_) { $("#tplDetail").hidden = true; return; }
-    const bp = t.blueprint;
-    $("#tplDetail").hidden = false; $("#tplTitle").textContent = t.name; $("#tplDesc").textContent = bp.description || "";
-    $("#tplSections").innerHTML = (bp.sections || []).map((s) => `<li><strong>${esc(s.title)}</strong> <span class="muted">${esc(s.purpose || "")}</span><br>
-      ${(s.kpis || []).map((k) => `<span class="k ${k.available === false ? "na" : ""}" title="${esc(k.note || k.metric || "custom query")}">${esc(k.label || k.source_label)}${k.available === false ? " — not in data" : ""}</span>`).join("")}
-      <div class="v">${(s.visuals || []).map((v) => v.builtin ? esc(v.builtin.replace(/_/g, " ")) : esc(v.title || "custom chart")).join(" · ")}</div></li>`).join("");
-    $("#tplJson").value = JSON.stringify(bp, null, 2);
-  }
-  $("#tplSave").addEventListener("click", async () => {
-    let bp; try { bp = JSON.parse($("#tplJson").value); } catch (e) { return toast("That JSON is not valid: " + e.message, true); }
-    try { await api(`/api/templates/${S.templateId}`, { method: "PUT", json: { blueprint: bp } }); toast("Layout saved"); loadTemplates(); } catch (e) { toast(e.message, true); }
-  });
-  $("#tplDel").addEventListener("click", async () => {
-    if (!confirm("Delete this layout?")) return;
-    await api(`/api/templates/${S.templateId}`, { method: "DELETE" }); S.templateId = null; loadTemplates();
-  });
-  $("#tplUse").addEventListener("click", async () => {
-    show("report"); await loadTemplatesInto($("#repTemplate")); $("#repTemplate").value = S.templateId; $("#genBtn").click();
   });
 
   // ------------------------------------------------------------ ask
@@ -426,14 +473,18 @@
   const SUGGEST = ["What are the top 3 risks in this data?", "Which perception lens is rising fastest, and why?",
     "Show weekly negative share for the focus brand", "Who are the most active authors on negative posts?",
     "Compare negative share across all brands", "Give 5 example complaints about fees and charges"];
+  const SUGGEST_COMBINED = ["Compare the datasets on rows, negative share and engagement", "Which items appear in more than one dataset?",
+    "What is the most important insight across all the data?", "Which columns are available in the shared files?"];
 
   async function loadChat() {
     $("#chat").innerHTML = "";
+    $("#askAllBtn").hidden = isCombined() || !S.datasets.some((d) => d.kind !== "combined" && d.status === "ready" && d.id !== S.ds?.id);
+    $("#askScope").textContent = !S.ds ? "" : isCombined() ? `Asking across ${(S.ds.meta.sources || []).length} datasets · ${fmt(S.ds.meta.rows)} rows` : `Asking ${S.ds.name} · ${fmt(S.ds.meta?.rows)} rows`;
     if (!S.ds) { $("#chat").innerHTML = `<div class="empty">Pick a dataset to start asking questions.</div>`; return; }
     const h = await api(`/api/chat/${S.ds.id}`);
-    if (!h.length) $("#chat").innerHTML = `<div class="empty">Ask a question about <strong>${esc(S.ds.name)}</strong>. Answers are calculated from the data and show how they were worked out.</div>`;
+    if (!h.length) $("#chat").innerHTML = `<div class="empty">Ask anything about <strong>${esc(S.ds.name)}</strong> — including any column of the uploaded files. Answers are calculated from every row and show how they were worked out.</div>`;
     h.forEach((m) => addMsg(m.role, m.content, m.evidence, m.provider));
-    $("#chips").innerHTML = SUGGEST.map((s) => `<button type="button">${esc(s)}</button>`).join("");
+    $("#chips").innerHTML = (isCombined() ? [...SUGGEST_COMBINED, ...SUGGEST.slice(0, 2)] : SUGGEST).map((s) => `<button type="button">${esc(s)}</button>`).join("");
   }
   $("#chips").addEventListener("click", (e) => { if (e.target.tagName === "BUTTON") { $("#askInput").value = e.target.textContent; $("#askForm").requestSubmit(); } });
   $("#askInput").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#askForm").requestSubmit(); } });
@@ -450,23 +501,77 @@
     } catch (err) { wait.innerHTML = `<p class="s-Negative">${esc(err.message)}</p>`; }
     $("#askBtn").disabled = false; $("#chat").scrollTop = $("#chat").scrollHeight;
   });
+  $("#askAllBtn").addEventListener("click", async () => { await goCombined(); loadChat(); });
   $("#clearChat").addEventListener("click", async () => { if (S.ds && confirm("Clear this conversation?")) { await api(`/api/chat/${S.ds.id}`, { method: "DELETE" }); loadChat(); } });
 
   // ------------------------------------------------------------ settings
   async function loadSettings() {
     const s = (S.settings = await api("/api/settings"));
-    const c = s.providers.claude, a = s.providers.azure_openai;
+    const c = s.providers.claude, a = s.providers.azure_openai, f = s.foundry;
     $("#sClaudeKey").value = ""; $("#sClaudeKey").placeholder = c.key_masked || (c.key_from_env ? "Set via environment variable" : "sk-ant-…");
     $("#sClaudeState").textContent = c.configured ? "Configured. Leave blank to keep the current key." : "Not configured.";
     $("#sClaudeModel").value = c.model;
     $("#sAzEndpoint").value = a.endpoint; $("#sAzDeploy").value = a.deployment; $("#sAzVersion").value = a.api_version;
     $("#sAzKey").value = ""; $("#sAzKey").placeholder = a.key_masked || (a.key_from_env ? "Set via environment variable" : "Azure key");
     $("#sAzState").textContent = a.configured ? "Configured. Leave blank to keep the current key." : "Not configured.";
+    $("#sFdEndpoint").value = f.endpoint || ""; $("#sFdDeploy").value = f.deployment || ""; $("#sFdStyle").value = f.api_style || "auto"; $("#sFdVersion").value = f.api_version || "";
+    $("#sFdKey").value = ""; $("#sFdKey").placeholder = f.key_masked || (f.key_from_env ? "Set via environment variable" : "Foundry key");
+    $("#sFdState").textContent = f.configured ? "Configured. Leave blank to keep the current key." : "Not configured.";
+    showFoundryUrl();
+    S.custom = s.custom_models.map((m) => ({ ...m }));
+    renderCustom();
+    $("#cmPreset").innerHTML = `<option value="">Custom</option>` + s.presets.map((p, i) => `<option value="${i}">${esc(p.name)}</option>`).join("");
+    $("#sDefault").innerHTML = s.connections.map((x) => `<option value="${esc(x.id)}" ${x.configured ? "" : "disabled"}>${esc(x.name)}${x.configured ? "" : " — not set up"}</option>`).join("");
     $("#sDefault").value = s.default_provider; $("#sOrg").value = s.org_name;
     $("#sLenses").value = JSON.stringify(s.lens_taxonomy, null, 2);
     $("#adminBox").hidden = !s.admin_required; $("#adminToken").value = sessionStorage.getItem("adminToken") || "";
     renderProvider();
   }
+
+  function renderCustom() {
+    $("#cmList").innerHTML = S.custom.length ? `<table class="list"><tr><th>Name</th><th>Base URL</th><th>Model</th><th>Key</th><th></th></tr>` + S.custom.map((m, i) => `<tr>
+      <td><strong>${esc(m.name)}</strong>${m.from_env ? ' <small class="muted">(environment)</small>' : ""}</td><td class="muted">${esc(m.base_url)}</td><td>${esc(m.model)}</td>
+      <td>${m.api_key ? "new key (unsaved)" : esc(m.key_masked || (m.configured ? "not needed" : "missing"))}</td>
+      <td>${m.id ? `<button class="ghost" data-cmtest="${i}">Test</button>` : ""}${m.from_env ? "" : `<button class="ghost danger" data-cmdel="${i}">Remove</button>`}<span class="test-out" id="cmt-${i}"></span></td></tr>`).join("") + "</table>"
+      : `<p class="muted">No third-party models yet.</p>`;
+  }
+  $("#cmList").addEventListener("click", async (e) => {
+    const del = e.target.dataset.cmdel, t = e.target.dataset.cmtest;
+    if (del != null) { S.custom.splice(+del, 1); renderCustom(); toast("Removed — press Save settings to apply"); }
+    if (t != null) {
+      const m = S.custom[+t], out = $(`#cmt-${t}`); out.className = "test-out"; out.textContent = "Testing…";
+      try { const r = await api("/api/settings/test", { method: "POST", json: { provider: "custom:" + m.id, draft: m.api_key ? { api_key: m.api_key } : null } }); out.className = "test-out ok"; out.textContent = `OK in ${r.seconds}s`; }
+      catch (err) { out.className = "test-out err"; out.textContent = err.message.slice(0, 160); }
+    }
+  });
+  $("#cmPreset").addEventListener("change", (e) => {
+    const p = S.settings.presets[e.target.value]; if (!p) return;
+    $("#cmName").value = p.name; $("#cmBase").value = p.base_url; $("#cmModel").value = p.model; $("#cmKey").focus();
+  });
+  const cmDraft = () => ({ name: $("#cmName").value.trim(), base_url: $("#cmBase").value.trim(), model: $("#cmModel").value.trim(), api_key: $("#cmKey").value.trim() });
+  $("#cmTest").addEventListener("click", async () => {
+    const d = cmDraft(), out = $("#cmOut"); out.className = "test-out"; out.textContent = "Testing…";
+    if (!d.base_url || !d.model) { out.className = "test-out err"; out.textContent = "Base URL and model are needed"; return; }
+    try { const r = await api("/api/settings/test", { method: "POST", json: { provider: "custom:__draft__", draft: d } }); out.className = "test-out ok"; out.textContent = `Connected in ${r.seconds}s`; }
+    catch (e) { out.className = "test-out err"; out.textContent = e.message.slice(0, 160); }
+  });
+  $("#cmAdd").addEventListener("click", () => {
+    const d = cmDraft();
+    if (!d.name || !d.base_url || !d.model) return toast("Give the model a name, a base URL and a model name", true);
+    S.custom.push(d); renderCustom();
+    ["#cmName", "#cmBase", "#cmModel", "#cmKey"].forEach((x) => ($(x).value = "")); $("#cmPreset").value = "";
+    $("#cmOut").textContent = ""; toast("Added — press Save settings to keep it");
+  });
+
+  let fdT;
+  async function showFoundryUrl() {
+    const ep = $("#sFdEndpoint").value.trim();
+    if (!ep) { $("#sFdUrl").textContent = "Paste the resource or project endpoint from the Foundry portal."; return; }
+    try { const r = await api("/api/settings/foundry-url", { method: "POST", json: { endpoint: ep, api_style: $("#sFdStyle").value } }); $("#sFdUrl").textContent = `Requests go to ${r.base_url}`; } catch (_) {}
+  }
+  $("#sFdEndpoint").addEventListener("input", () => { clearTimeout(fdT); fdT = setTimeout(showFoundryUrl, 400); });
+  $("#sFdStyle").addEventListener("change", showFoundryUrl);
+
   $("#resetLenses").addEventListener("click", async () => {
     if (!confirm("Restore the default lenses?")) return;
     await api("/api/settings", { method: "POST", json: { lens_taxonomy: [] } }); loadSettings(); toast("Default lenses restored");
@@ -477,13 +582,21 @@
     const body = { anthropic_api_key: $("#sClaudeKey").value, anthropic_model: $("#sClaudeModel").value,
       azure_openai_endpoint: $("#sAzEndpoint").value, azure_openai_deployment: $("#sAzDeploy").value,
       azure_openai_api_version: $("#sAzVersion").value, azure_openai_api_key: $("#sAzKey").value,
+      foundry_endpoint: $("#sFdEndpoint").value, foundry_deployment: $("#sFdDeploy").value, foundry_api_style: $("#sFdStyle").value,
+      foundry_api_version: $("#sFdVersion").value, foundry_api_key: $("#sFdKey").value,
+      custom_models: S.custom.filter((m) => !m.from_env).map(({ id, name, base_url, model, api_key }) => ({ id, name, base_url, model, api_key })),
       default_provider: $("#sDefault").value, org_name: $("#sOrg").value, lens_taxonomy: lenses };
     try { await api("/api/settings", { method: "POST", json: body }); await loadSettings(); $("#saveOut").textContent = "Saved"; $("#saveOut").className = "test-out ok"; toast("Settings saved"); }
     catch (e) { $("#saveOut").textContent = e.message; $("#saveOut").className = "test-out err"; }
   });
+  // Test uses what is typed in the form (not yet saved); empty key fields keep the saved key.
+  const draftFor = (p) => p === "claude" ? { api_key: $("#sClaudeKey").value, model: $("#sClaudeModel").value }
+    : p === "azure_openai" ? { api_key: $("#sAzKey").value, endpoint: $("#sAzEndpoint").value, deployment: $("#sAzDeploy").value, api_version: $("#sAzVersion").value }
+    : { api_key: $("#sFdKey").value, endpoint: $("#sFdEndpoint").value, deployment: $("#sFdDeploy").value, api_style: $("#sFdStyle").value, api_version: $("#sFdVersion").value };
   $$("[data-test]").forEach((b) => b.addEventListener("click", async () => {
+    if ($("#adminToken").value) sessionStorage.setItem("adminToken", $("#adminToken").value);
     const out = $(`#test-${b.dataset.test}`); out.className = "test-out"; out.textContent = "Testing…";
-    try { const r = await api("/api/settings/test", { method: "POST", json: { provider: b.dataset.test } }); out.className = "test-out ok"; out.textContent = `Connected in ${r.seconds}s`; }
+    try { const r = await api("/api/settings/test", { method: "POST", json: { provider: b.dataset.test, draft: draftFor(b.dataset.test) } }); out.className = "test-out ok"; out.textContent = `Connected in ${r.seconds}s${r.base_url ? " · " + r.base_url : ""}`; }
     catch (e) { out.className = "test-out err"; out.textContent = e.message.slice(0, 160); }
   }));
 

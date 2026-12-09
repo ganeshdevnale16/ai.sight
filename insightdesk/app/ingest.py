@@ -71,11 +71,12 @@ DOMAIN_PLATFORMS = [
 
 
 # ------------------------------------------------------------------ reading
-def read_table(path: Path) -> pd.DataFrame:
+def read_table(path: Path, notes: list | None = None) -> pd.DataFrame:
+    """Read every row of the file. Rows are never dropped — not even blank ones (they are flagged later)."""
+    notes = notes if notes is not None else []
     ext = path.suffix.lower()
     if ext in (".xlsx", ".xlsm", ".xls"):
-        sheets = pd.read_excel(path, sheet_name=None)
-        df = max(sheets.values(), key=len)
+        df = _read_workbook(path, notes)
     elif ext == ".json":
         raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
         if isinstance(raw, dict):
@@ -92,7 +93,42 @@ def read_table(path: Path) -> pd.DataFrame:
         if df[c].dtype == object or str(df[c].dtype).startswith("str"):
             s = df[c].astype("string")
             df[c] = s.where(~s.str.fullmatch(r"#+", na=False)).str.replace(r"\\:", ":", regex=True)
-    return df.dropna(how="all")
+    df = df.reset_index(drop=True)
+    blank = int(df.isna().all(axis=1).sum())
+    if blank:
+        notes.append(f"{blank:,} blank row(s) kept and flagged as 'Empty row'")
+    return df
+
+
+def _read_workbook(path: Path, notes: list) -> pd.DataFrame:
+    """All sheets that share the main sheet's layout are stacked (with a 'sheet' column), so no rows are lost
+    when an export is split across tabs. Sheets with a different layout are reported, not merged."""
+    sheets = {str(k): v for k, v in pd.read_excel(path, sheet_name=None).items()}
+    sheets = {k: v for k, v in sheets.items() if v.shape[1] > 0 and len(v)}
+    if not sheets:
+        return pd.DataFrame()
+    main = max(sheets, key=lambda k: len(sheets[k]))
+    base_cols = {str(c).strip().lower() for c in sheets[main].columns}
+    keep, skipped = [], []
+    for name, sh in sheets.items():
+        cols = {str(c).strip().lower() for c in sh.columns}
+        overlap = len(cols & base_cols) / max(len(base_cols), 1)
+        (keep if (name == main or overlap >= 0.6) else skipped).append(name)
+    if len(keep) == 1:
+        df = sheets[main]
+    else:
+        frames = []
+        for name in keep:
+            sh = sheets[name].copy()
+            sh.columns = [str(c).strip() for c in sh.columns]
+            sh.insert(0, "sheet", name)
+            frames.append(sh)
+        df = pd.concat(frames, ignore_index=True, sort=False)
+        notes.append(f"Stacked {len(keep)} sheets with the same layout: {', '.join(keep)}")
+    if skipped:
+        notes.append("Sheets with a different layout were not merged (upload them as their own dataset): "
+                     + ", ".join(f"{k} ({len(sheets[k]):,} rows)" for k in skipped))
+    return df
 
 
 def _read_csv(path: Path) -> pd.DataFrame:
@@ -311,6 +347,11 @@ def build_canonical(raw: pd.DataFrame, mapping: dict) -> pd.DataFrame:
     n = len(raw)
     out = pd.DataFrame(index=raw.index)
     out["row_id"] = np.arange(n)
+    # where each row sits in the uploaded file (header = line 1), so any row can be traced back
+    if "sheet" in raw.columns:
+        out["source_row"] = (raw.groupby("sheet", sort=False).cumcount() + 2).to_numpy()
+    else:
+        out["source_row"] = np.arange(n) + 2
 
     url = _col(raw, mapping, "url")
     out["url"] = url.astype("string") if url is not None else pd.Series(pd.NA, index=raw.index, dtype="string")

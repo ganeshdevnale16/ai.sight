@@ -41,6 +41,8 @@ BUILTINS = {
     "formulas_table": "Advanced signals: coordination C, newsroom escalation E, journalist trend, vacuum V, pull-through PT, resilience R",
     "data_health": "Noise gate: items excluded by reason",
     "author_mix": "Media vs individual vs brand-owned authors",
+    "insights_table": "Dynamic insights found in the shared data (all datasets combined where several were shared)",
+    "datasets_table": "Rows, coverage and negative share per shared dataset",
 }
 
 C_NEG, C_NEU, C_POS, C_INK, C_ACC = "#B42318", "#A9B4C2", "#1E7B4E", "#16202B", "#0F5C63"
@@ -181,6 +183,17 @@ def builtin(name, facts):
             rows.append(["Reputation resilience (R)", _fmt(rr.get("R"), "dec").lstrip("+"), rr.get("reading", "—"),
                          f"recovery {rr.get('recovery_speed')}, defenders {rr.get('defender_ratio')}, advocacy {rr.get('advocacy_share')}, floor {rr.get('sentiment_floor')}"])
         return {"kind": "table", "title": "Advanced signals", "columns": ["Signal", "Value", "Reading", "Components"], "rows": rows}
+    if name == "insights_table" and facts.get("insights"):
+        I = [i for i in facts["insights"] if i.get("category") != "Note"][:12]
+        return {"kind": "table", "title": "What the data shows",
+                "columns": ["Area", "Finding", "Value", "Detail"],
+                "rows": [[i["category"], i["title"], i.get("value") or "", i["text"]] for i in I]}
+    if name == "datasets_table":
+        I = next((i for i in facts.get("insights") or [] if i["id"] == "datasets" and i.get("evidence")), None)
+        if I:
+            return {"kind": "table", "title": "Shared datasets", "columns": I["evidence"]["columns"],
+                    "rows": [[_fmt(c) if isinstance(c, (int, float)) and not isinstance(c, bool) else c for c in r]
+                             for r in I["evidence"]["rows"]]}
     return None
 
 
@@ -227,8 +240,16 @@ def standard_blueprint(facts) -> dict:
         {"id": "method", "title": "Method and scope", "visuals": [{"builtin": "data_health"}], "ai": {"narrative": False},
          "method": True},
     ]
+    combined = len(facts.get("meta", {}).get("datasets") or []) > 1
+    sections.insert(1, {"id": "insights", "title": "Key insights from the data",
+                        "visuals": ([{"builtin": "datasets_table"}] if combined else []) + [{"builtin": "insights_table"}],
+                        "ai": {"narrative": True,
+                               "guidance": "Explain what the automatically found insights mean together: which ones "
+                                           "matter most, how they connect"
+                                           + (", and how the shared datasets differ or overlap" if combined else "")
+                                           + ". Use only the figures in the insights table."}})
     if multi:
-        sections.insert(3, {"id": "peers", "title": "Competitor context", "visuals": [{"builtin": "peers_table"}, {"builtin": "sov_chart"}],
+        sections.insert(4, {"id": "peers", "title": "Competitor context", "visuals": [{"builtin": "peers_table"}, {"builtin": "sov_chart"}],
                             "ai": {"narrative": True, "guidance": "Compare the focus brand's negative share and share of voice with peers."}})
     return {"name": "Reputation risk scan", "description": "Built-in reputation intelligence report", "sections": sections}
 
@@ -311,6 +332,10 @@ def _compact_facts(facts):
         f[k] = (f.get(k) or [])[:6]
     for s in f.get("spikes", []):
         s["sample_posts"] = s.get("sample_posts", [])[:3]
+    for i in f.get("insights", []):
+        i.pop("ask", None)
+        if i.get("evidence"):
+            i["evidence"] = {"columns": i["evidence"]["columns"], "rows": i["evidence"]["rows"][:8]}
     return f
 
 

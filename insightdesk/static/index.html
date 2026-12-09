@@ -23,8 +23,8 @@
     <div class="brand"><span class="mark" aria-hidden="true"></span>InsightDesk</div>
     <ol class="steps">
       <li><button data-view="data" class="on"><span class="n">1</span>Data</button></li>
-      <li><button data-view="report"><span class="n">2</span>Report</button></li>
-      <li><button data-view="template"><span class="n">3</span>Report from a sample</button></li>
+      <li><button data-view="insights"><span class="n">2</span>Insights</button></li>
+      <li><button data-view="report"><span class="n">3</span>Report</button></li>
       <li><button data-view="ask"><span class="n">4</span>Ask the data</button></li>
     </ol>
     <button data-view="settings" class="settings-link">Settings</button>
@@ -44,11 +44,11 @@
     <!-- ============================ DATA -->
     <section class="view" id="view-data">
       <h1>Data</h1>
-      <p class="lede">Upload a social-listening or media export. It is cleaned, scored and analysed automatically.</p>
+      <p class="lede">Upload one or more social-listening or media exports. Every row is kept; noise is flagged, never deleted. All uploads are combined automatically so you can analyse and ask questions across them.</p>
 
       <div class="upload" id="dropzone" tabindex="0">
         <div>
-          <strong>Drop a file here</strong> or <label class="linkish">choose one<input type="file" id="dataFile" accept=".csv,.xlsx,.xls,.xlsm,.json,.txt,.md,.tsv" hidden></label>
+          <strong>Drop files here</strong> or <label class="linkish">choose files<input type="file" id="dataFile" accept=".csv,.xlsx,.xls,.xlsm,.json,.txt,.md,.tsv" multiple hidden></label>
           <div class="hint" id="uploadHint">CSV, Excel, JSON. Up to 200 MB.</div>
         </div>
         <input type="text" id="dataName" placeholder="Dataset name (optional)" aria-label="Dataset name">
@@ -58,6 +58,7 @@
       <div id="dsEmpty" class="empty">Upload your first file to see data health, lenses and reports.</div>
 
       <div id="dsDetail" hidden>
+        <div class="comb-note" id="combNote" hidden></div>
         <div class="health">
           <div class="health-head">
             <h2 id="dsTitle"></h2>
@@ -89,9 +90,11 @@
         <div class="panel">
           <div class="row-head">
             <div class="tabs" role="tablist">
-              <button role="tab" data-set="actionable" class="on">Actionable</button>
+              <button role="tab" data-set="all" class="on">All rows</button>
+              <button role="tab" data-set="actionable">Actionable</button>
               <button role="tab" data-set="excluded">Excluded bin</button>
             </div>
+            <select id="srcSel" hidden aria-label="Source dataset"></select>
             <select id="reasonSel" hidden aria-label="Exclusion reason"></select>
             <input type="search" id="rowSearch" placeholder="Search text" aria-label="Search rows">
             <button class="ghost" id="exportBtn">Export CSV</button>
@@ -101,10 +104,22 @@
         </div>
 
         <div class="panel">
-          <h3>All datasets</h3>
+          <div class="row-head"><h3>All datasets</h3><button class="primary" id="combineBtn">Combine all datasets</button></div>
+          <p class="hint">The combined dataset stacks every row of every upload (with a <em>dataset</em> column) and refreshes itself when you upload, re-run or delete a file.</p>
           <div class="scroll"><table class="list" id="dsList"></table></div>
         </div>
       </div>
+    </section>
+
+    <!-- ============================ INSIGHTS -->
+    <section class="view" id="view-insights" hidden>
+      <div class="ask-head"><h1>Insights</h1>
+        <button class="ghost" id="insAllBtn" hidden>Show insights across all datasets</button>
+        <button class="primary" id="insExplain">Explain with AI</button></div>
+      <p class="lede" id="insLede">Findings discovered automatically from the data — trends, shifts, gaps between datasets, overlaps, rising topics and the values of your own columns that stand out. Every figure is computed from the rows.</p>
+      <div class="filters" id="insFilters"></div>
+      <div class="panel ai-brief" id="insBrief" hidden></div>
+      <div class="ins-grid" id="insGrid"></div>
     </section>
 
     <!-- ============================ REPORT -->
@@ -112,9 +127,7 @@
       <h1>Report</h1>
       <p class="lede">Every figure is computed from your data; the AI writes the narrative and each number it uses is checked.</p>
       <div class="panel form">
-        <label>Report layout
-          <select id="repTemplate"><option value="">Reputation risk scan (built in)</option></select>
-        </label>
+        <p class="muted" id="repScope">Report format: Reputation risk scan, with a key-insights section built from the shared data.</p>
         <label>Reader and focus (optional)
           <textarea id="repFocus" rows="2" placeholder="e.g. For the board risk committee; focus on governance and the class action"></textarea>
         </label>
@@ -137,38 +150,12 @@
       </div>
     </section>
 
-    <!-- ============================ TEMPLATE -->
-    <section class="view" id="view-template" hidden>
-      <h1>Report from a sample</h1>
-      <p class="lede">Upload an existing report. Its sections, KPIs and charts are mapped onto the current dataset so you get the same report on new data.</p>
-      <div class="panel form">
-        <div class="upload slim" id="tplDrop" tabindex="0">
-          <div><strong>Sample report</strong> — <label class="linkish">choose a file<input type="file" id="tplFile" accept=".pdf,.pptx,.potx,.docx,.dotx,.xlsx,.xls,.csv,.png,.jpg,.jpeg,.webp,.txt,.md" hidden></label>
-          <div class="hint">PDF, PowerPoint, Word, Excel or an image of a report.</div><div id="tplFileName" class="hint"></div></div>
-        </div>
-        <label>Template name<input id="tplName" placeholder="e.g. Monthly board scan"></label>
-        <div class="actions"><button class="primary" id="tplBtn">Learn this layout</button></div>
-        <div class="job" id="tplJob" hidden></div>
-      </div>
-      <div class="split">
-        <div class="panel reports-list"><h3>Saved layouts</h3><ul id="tplList" class="plain"></ul></div>
-        <div class="panel" id="tplDetail" hidden>
-          <div class="row-head"><h3 id="tplTitle"></h3>
-            <button class="primary" id="tplUse">Create report with this layout</button>
-            <button class="ghost danger" id="tplDel">Delete</button></div>
-          <p class="muted" id="tplDesc"></p>
-          <ol class="bp" id="tplSections"></ol>
-          <details><summary>Edit layout (JSON)</summary>
-            <textarea id="tplJson" rows="18" class="mono" aria-label="Blueprint JSON"></textarea>
-            <div class="actions"><button class="ghost" id="tplSave">Save changes</button></div>
-          </details>
-        </div>
-      </div>
-    </section>
-
     <!-- ============================ ASK -->
     <section class="view" id="view-ask" hidden>
-      <div class="ask-head"><h1>Ask the data</h1><button class="ghost" id="clearChat">Clear conversation</button></div>
+      <div class="ask-head"><h1>Ask the data</h1>
+        <span class="scope" id="askScope"></span>
+        <button class="ghost" id="askAllBtn" hidden>Ask across all datasets</button>
+        <button class="ghost" id="clearChat">Clear conversation</button></div>
       <div class="chat" id="chat" aria-live="polite"></div>
       <div class="chips" id="chips"></div>
       <form class="composer" id="askForm">
@@ -200,10 +187,33 @@
           <label>API key<input type="password" id="sAzKey" autocomplete="off"><span class="hint" id="sAzState"></span></label>
           <div class="actions"><button class="ghost" data-test="azure_openai">Test connection</button><span class="test-out" id="test-azure_openai"></span></div>
         </div>
+        <div class="panel form">
+          <h3>Microsoft Foundry</h3>
+          <p class="hint">One endpoint for OpenAI models and third-party models deployed in your Foundry resource (Llama, DeepSeek, Mistral, Grok, Phi …).</p>
+          <label>Endpoint<input id="sFdEndpoint" placeholder="https://your-resource.services.ai.azure.com/"><span class="hint" id="sFdUrl">Paste the resource or project endpoint from the Foundry portal.</span></label>
+          <label>Model deployment name<input id="sFdDeploy" placeholder="e.g. gpt-4.1, DeepSeek-V3, Llama-3.3-70B-Instruct"></label>
+          <label>API route<select id="sFdStyle"><option value="auto">Automatic</option><option value="v1">OpenAI v1 (/openai/v1)</option><option value="inference">Model inference (/models)</option></select></label>
+          <label>API version<input id="sFdVersion"><span class="hint">Only used by the /models route.</span></label>
+          <label>API key<input type="password" id="sFdKey" autocomplete="off"><span class="hint" id="sFdState"></span></label>
+          <div class="actions"><button class="ghost" data-test="foundry">Test connection</button><span class="test-out" id="test-foundry"></span></div>
+        </div>
+      </div>
+      <div class="panel form">
+        <h3>Third-party models</h3>
+        <p class="hint">Any OpenAI-compatible API: OpenAI, Gemini, Mistral, DeepSeek, Groq, Together, OpenRouter, xAI, a local Ollama server … Each one you add can answer questions, write reports and explain insights.</p>
+        <div id="cmList"></div>
+        <div class="cm-add">
+          <label>Start from<select id="cmPreset"><option value="">Custom</option></select></label>
+          <label>Name<input id="cmName" placeholder="e.g. Groq Llama"></label>
+          <label>Base URL<input id="cmBase" placeholder="https://api.example.com/v1"></label>
+          <label>Model<input id="cmModel" placeholder="model name"></label>
+          <label>API key<input type="password" id="cmKey" autocomplete="off" placeholder="Not needed for a local server"></label>
+          <div class="actions"><button class="ghost" id="cmTest">Test</button><button class="ghost" id="cmAdd">Add model</button><span class="test-out" id="cmOut"></span></div>
+        </div>
       </div>
       <div class="panel form">
         <h3>Defaults</h3>
-        <label>Default AI provider<select id="sDefault"><option value="claude">Claude</option><option value="azure_openai">Azure OpenAI</option></select></label>
+        <label>Default AI connection<select id="sDefault"></select></label>
         <label>Organisation name on reports<input id="sOrg" placeholder="e.g. InsightDesk — reputation intelligence"></label>
       </div>
       <div class="panel form">
@@ -220,10 +230,7 @@
   <form method="dialog">
     <h2 id="provDlgTitle">Which AI should write this report?</h2>
     <p class="muted" id="provDlgSub">Both use the same computed figures; only the writing differs.</p>
-    <div class="prov-opts">
-      <button value="claude" class="prov-opt" data-p="claude"><strong>Claude</strong><span>Anthropic · <b data-model="claude"></b></span><small data-state="claude"></small></button>
-      <button value="azure_openai" class="prov-opt" data-p="azure_openai"><strong>OpenAI</strong><span>Azure OpenAI · <b data-model="azure_openai"></b></span><small data-state="azure_openai"></small></button>
-    </div>
+    <div class="prov-opts" id="provOpts"></div>
     <div class="actions"><button value="cancel" class="ghost">Cancel</button></div>
   </form>
 </dialog>
